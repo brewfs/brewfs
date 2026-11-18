@@ -64,6 +64,13 @@ impl<S: BlockStore + Send + Sync> BlockStore for MountStore<S> {
         }
     }
 
+    async fn try_read_cached_range(&self, key: BlockKey, offset: u64, buf: &mut [u8]) -> bool {
+        match self {
+            Self::Standalone(store) => store.try_read_cached_range(key, offset, buf).await,
+            Self::Operator(store) => store.try_read_cached_range(key, offset, buf).await,
+        }
+    }
+
     async fn warm_range(&self, key: BlockKey, offset: u64, len: usize) -> anyhow::Result<()> {
         match self {
             Self::Standalone(store) => store.warm_range(key, offset, len).await,

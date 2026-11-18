@@ -173,7 +173,8 @@ fn validate_fixed_layer_pair(chain: &[LayerRecord]) -> Result<(), WorkspaceError
 /// Cache keys whose source rows one versioned commit writes. A cached value
 /// depends only on the rows of its own key: `Inode` on that inode's rows,
 /// `Permission` on its inode and ACL-xattr rows, `Dentry`/`Xattr` on that
-/// exact (parent|ino, name). Extent rows touch only their inode's entries.
+/// exact (parent|ino, name). Each dentry also affects its parent's directory listing.
+/// Extent rows touch only their inode's entries.
 /// ACL rows have no per-key mapping, so they clear the whole row cache.
 pub(super) struct RowsWritten {
     row_keys: Option<Vec<row_cache::RowKey>>,
@@ -204,14 +205,19 @@ impl RowsWritten {
                 .chain(request.xattrs.iter().map(|row| row.ino))
                 .collect::<BTreeSet<_>>();
             let mut keys = Vec::with_capacity(
-                inodes.len() * 2 + request.dentries.len() + request.xattrs.len(),
+                inodes.len() * 2 + request.dentries.len() * 2 + request.xattrs.len(),
             );
             for ino in inodes {
                 keys.push(row_cache::RowKey::Inode(ino));
                 keys.push(row_cache::RowKey::Permission(ino));
             }
+            let layers = request
+                .expected_layers
+                .each_ref()
+                .map(|layer| layer.layer_id);
             for row in &request.dentries {
                 keys.push(row_cache::RowKey::Dentry(row.parent_ino, row.name.clone()));
+                keys.push(row_cache::RowKey::Directory(layers, row.parent_ino));
             }
             for row in &request.xattrs {
                 keys.push(row_cache::RowKey::Xattr(row.ino, row.name.clone()));
@@ -2820,16 +2826,48 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
             return Err(MetaError::NotDirectory(ino));
         }
         let chain = self.chain().await?;
-        let rows = self
-            .store
-            .get_dentry_deltas(DentryQuery {
-                layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
-                parent_ino: ino,
-                name: None,
-            })
-            .await
-            .map_err(workspace_to_meta)?;
-        resolve_directory(&chain, &rows, ino)
+        let directory_key = match chain.as_slice() {
+            [head, base] => Some((
+                [head.layer_id, base.layer_id],
+                row_cache::RowKey::Directory([head.layer_id, base.layer_id], ino),
+            )),
+            _ => None,
+        };
+        let cache = self.upper_row_cache();
+        let (rows, admission) = match (cache, directory_key) {
+            (Some(cache), Some((_, ref key))) => match cache.get(key) {
+                Some(row_cache::RowValue::Dentry(rows)) => (rows, None),
+                _ => {
+                    let ticket = cache.ticket();
+                    let rows = self
+                        .store
+                        .get_dentry_deltas(DentryQuery {
+                            layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
+                            parent_ino: ino,
+                            name: None,
+                        })
+                        .await
+                        .map_err(workspace_to_meta)?;
+                    (
+                        row_cache::Retained::new(rows),
+                        Some((cache, ticket, key.clone())),
+                    )
+                }
+            },
+            _ => {
+                let rows = self
+                    .store
+                    .get_dentry_deltas(DentryQuery {
+                        layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
+                        parent_ino: ino,
+                        name: None,
+                    })
+                    .await
+                    .map_err(workspace_to_meta)?;
+                (row_cache::Retained::new(rows), None)
+            }
+        };
+        let entries = resolve_directory(&chain, &rows, ino)
             .map_err(workspace_to_meta)?
             .into_iter()
             .map(|entry| {
@@ -2839,7 +2877,11 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
                     kind: file_type_from_code(entry.entry_type)?,
                 })
             })
-            .collect()
+            .collect::<Result<Vec<_>, MetaError>>()?;
+        if let Some((cache, ticket, key)) = admission {
+            cache.insert(ticket, key, row_cache::RowValue::Dentry(rows));
+        }
+        Ok(entries)
     }
 
     async fn opendir(&self, ino: i64) -> Result<DirHandle, MetaError> {
@@ -4016,6 +4058,26 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
 
     async fn get_xattr_bytes(&self, inode: i64, name: &[u8]) -> Result<Option<Vec<u8>>, MetaError> {
         validate_xattr_name_bytes(name)?;
+        if self.packed_lower().is_none()
+            && (name == ACCESS_XATTR || name == DEFAULT_XATTR)
+            && self.lease_validity.is_some()
+            && self.row_caches_authoritative()
+            && let Some(cache) = self.upper_row_cache()
+            && let Some(row_cache::RowValue::Permission(snapshot)) =
+                cache.get(&row_cache::RowKey::Permission(inode))
+        {
+            if resolve_inode(&snapshot.layers, &snapshot.inodes, inode)
+                .map_err(workspace_to_meta)?
+                .is_none()
+            {
+                return Err(MetaError::NotFound(inode));
+            }
+            return Ok(
+                resolve_xattr(&snapshot.layers, &snapshot.xattrs, inode, name)
+                    .map_err(workspace_to_meta)?
+                    .map(|resolved| resolved.value),
+            );
+        }
         let fence = self.packed_metadata_fence().await?;
         if self.stat(inode).await?.is_none() {
             return Err(MetaError::NotFound(inode));
@@ -4386,9 +4448,10 @@ impl<W: WorkspaceStore + 'static> WorkspaceReadPlanProvider for WorkspaceMetaLay
         if len == 0 {
             return Ok(ResolvedReadPlan::default());
         }
-        // Reuse the already scanned chunk for small random reads. Larger
-        // requests retain range plans to bound cold-miss materialization.
-        let reuse_chunk_plan = len <= 4096;
+        // Reuse the already scanned chunk for single-chunk files and small
+        // random reads. Multi-chunk files still retain range plans on large
+        // reads to bound cold-miss materialization.
+        let reuse_chunk_plan = len <= 4096 || inode.size <= self.chunk_size;
         let plan_range = if reuse_chunk_plan {
             0..self.chunk_size
         } else {
@@ -4412,19 +4475,28 @@ impl<W: WorkspaceStore + 'static> WorkspaceReadPlanProvider for WorkspaceMetaLay
             };
         }
         let chain = self.chain().await?;
-        let query = ExtentQuery {
-            layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
-            ino,
-            chunk_index,
-            range_start: plan_range.start,
-            range_end: plan_range.end,
-        };
-        let rows = if reuse_chunk_plan && chunk_index == 0 && inode.size <= 4096 {
-            self.store.get_small_file_extents(query).await
-        } else {
-            self.store.get_extent_deltas(query).await
-        }
-        .map_err(workspace_to_meta)?;
+        let layer_ids: Vec<_> = chain.iter().map(|layer| layer.layer_id).collect();
+        let range_start = plan_range.start;
+        let range_end = plan_range.end;
+        let try_small_snapshot = chunk_index == 0 && inode.size <= self.chunk_size;
+        let rows = kernel_cache::retry_busy_metadata_read(|| {
+            let query = ExtentQuery {
+                layer_ids: layer_ids.clone(),
+                ino,
+                chunk_index,
+                range_start,
+                range_end,
+            };
+            async move {
+                if try_small_snapshot {
+                    self.store.get_small_file_extents(query).await
+                } else {
+                    self.store.get_extent_deltas(query).await
+                }
+                .map_err(workspace_to_meta)
+            }
+        })
+        .await?;
         let extents = resolve_extents(&chain, &rows, ino, chunk_index, plan_range)
             .map_err(workspace_to_meta)?;
         let segments = extents

@@ -1142,6 +1142,8 @@ where
     state: Arc<VfsState<S, M>>,
     /// Mount-local override; None preserves the legacy environment setting.
     fuse_keep_cache: Option<bool>,
+    /// Mount-local override for FUSE_POSIX_ACL negotiation; None uses meta capability.
+    fuse_posix_acl: Option<bool>,
     /// Background tasks (compaction and gc) - only present when enabled
     #[allow(dead_code)]
     background_tasks: Option<VfsBackgroundTasks>,
@@ -1178,6 +1180,7 @@ where
             core: Arc::clone(&self.core),
             state: Arc::clone(&self.state),
             fuse_keep_cache: self.fuse_keep_cache,
+            fuse_posix_acl: self.fuse_posix_acl,
             // Note: background tasks are not cloned as they should be unique per VFS instance
             background_tasks: None,
         }
@@ -1709,6 +1712,7 @@ where
             core,
             state,
             fuse_keep_cache: None,
+            fuse_posix_acl: None,
             background_tasks,
         })
     }
@@ -1723,6 +1727,15 @@ where
 
     pub(crate) fn fuse_keep_cache_setting(&self) -> Option<bool> {
         self.fuse_keep_cache
+    }
+
+    pub(crate) fn with_fuse_posix_acl(mut self, posix_acl: Option<bool>) -> Self {
+        self.fuse_posix_acl = posix_acl;
+        self
+    }
+
+    pub(crate) fn fuse_posix_acl_setting(&self) -> Option<bool> {
+        self.fuse_posix_acl
     }
 
     pub(crate) fn root_ino(&self) -> i64 {

@@ -73,6 +73,18 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                 _reader: None,
             });
         }
+        if self.lease_validity.is_some() && self.row_caches_authoritative() {
+            let guard = self.guard().await;
+            if let Some(head) = self.store.take_committed_head(guard.expected_head_layer_id)
+                && let [_, base] = self.chain().await?.as_slice()
+            {
+                return Ok(MutationVersion {
+                    layers: [head, base.clone()],
+                    _permit: None,
+                    _reader: None,
+                });
+            }
+        }
         let layers = self
             .permission_snapshot(vec![self.root_ino()], None)
             .await?

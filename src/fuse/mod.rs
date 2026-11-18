@@ -1428,7 +1428,19 @@ where
         _lock_owner: u64,
     ) -> FuseResult<ReplyDirectoryPlus<BoxStream<'a, FuseResult<DirectoryEntryPlus>>>> {
         debug!(unique = req.unique, ino, fh, offset, "fuse.readdirplus");
-        let ttl = self.permission_cache_ttl();
+        let configured_ttl = self.configured_fuse_cache_ttl();
+        let fenced_deadline = if !configured_ttl.is_zero()
+            && self.meta_layer().posix_acl_capability()
+                == crate::meta::layer::PosixAclCapability::ReadWrite
+        {
+            self.meta_layer()
+                .kernel_metadata_cache_deadline(configured_ttl)
+                .await
+                .map_err(|error| Errno::from(VfsError::from_meta(PathHint::none(), error)))?
+        } else {
+            None
+        };
+        let base_ttl = self.permission_cache_ttl();
         let reply_guard = Filesystem::reserve_reply_memory(self, 256 * 1024)?;
         let mut all: Vec<DirectoryEntryPlus> = Vec::new();
 
@@ -1483,8 +1495,8 @@ where
                     name: OsString::from("."),
                     offset: 1,
                     attr: fattr,
-                    entry_ttl: ttl,
-                    attr_ttl: ttl,
+                    entry_ttl: base_ttl,
+                    attr_ttl: base_ttl,
                 });
             } else {
                 return Err(libc::ENOENT.into());
@@ -1502,8 +1514,8 @@ where
                     name: OsString::from(".."),
                     offset: 2,
                     attr: f,
-                    entry_ttl: ttl,
-                    attr_ttl: ttl,
+                    entry_ttl: base_ttl,
+                    attr_ttl: base_ttl,
                 });
             }
         } else if fh != 0 && include_dotdot_only {
@@ -1520,8 +1532,8 @@ where
                     name: OsString::from(".."),
                     offset: 2,
                     attr: f,
-                    entry_ttl: ttl,
-                    attr_ttl: ttl,
+                    entry_ttl: base_ttl,
+                    attr_ttl: base_ttl,
                 });
             }
         }
@@ -1554,8 +1566,17 @@ where
             }
         };
 
-        for (i, e) in entries.iter().enumerate() {
-            let Some(cattr) = self.stat_ino(e.ino).await else {
+        let child_inodes: Vec<i64> = entries.iter().map(|e| e.ino).collect();
+        let child_attrs: Vec<_> = {
+            use futures_util::StreamExt as _;
+            stream::iter(child_inodes)
+                .map(|child_ino| async move { self.stat_ino(child_ino).await })
+                .buffered(32)
+                .collect()
+                .await
+        };
+        for ((i, e), cattr_opt) in entries.iter().enumerate().zip(child_attrs) {
+            let Some(cattr) = cattr_opt else {
                 continue;
             };
             let fattr = vfs_to_fuse_attr(&cattr, &req, self.blocks_for_attr(&cattr));
@@ -1566,9 +1587,20 @@ where
                 name: os_string_from_raw_name(&e.name),
                 offset: (entries_offset + i as u64 + 3) as i64,
                 attr: fattr,
-                entry_ttl: ttl,
-                attr_ttl: ttl,
+                entry_ttl: base_ttl,
+                attr_ttl: base_ttl,
             });
+        }
+        if let Some(deadline) = fenced_deadline {
+            let ttl = deadline.saturating_duration_since(std::time::Instant::now());
+            for entry in &mut all {
+                if entry.inode != STATS_INODE {
+                    entry.entry_ttl = ttl;
+                    entry.attr_ttl = ttl;
+                }
+            }
+            self.stats().record_fuse_entry_valid(ttl);
+            self.stats().record_fuse_attr_valid(ttl);
         }
 
         let guards = (entries.guard, reply_guard);

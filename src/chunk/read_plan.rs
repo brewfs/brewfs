@@ -985,7 +985,11 @@ pub async fn execute_into<B: BlockStore + Sync>(
                 // SAFETY: block spans and plan segments were validated as disjoint.
                 let output = unsafe { send_buf.as_mut_slice() };
                 if let Some(cache) = &plan.parent_cache {
-                    cache.read(store, key, block_offset, output).await
+                    if store.try_read_cached_range(key, block_offset, output).await {
+                        Ok(())
+                    } else {
+                        cache.read(store, key, block_offset, output).await
+                    }
                 } else {
                     store.read_range(key, block_offset, output).await
                 }

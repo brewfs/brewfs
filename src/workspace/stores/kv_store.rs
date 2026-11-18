@@ -1659,6 +1659,7 @@ where
                 Err(error) => return Err(error),
             };
             if committed {
+                *self.committed_head.lock().unwrap() = Some(layer);
                 return Ok(result);
             }
             tokio::task::yield_now().await;
@@ -9767,4 +9768,5 @@ mod tests {
     include!("kv_store/public_sidecar_migration_tests.rs");
     include!("kv_store/packed_permission_migration_tests.rs");
     include!("kv_store/native_reverse_migration_tests.rs");
+    include!("kv_store/native_directory_cache_tests.rs");
 }

@@ -52,6 +52,10 @@ impl<S: BlockStore + Send + Sync> BlockStore for RuntimeBlockStore<S> {
         self.inner.read_cached_range(key, offset, len).await
     }
 
+    async fn try_read_cached_range(&self, key: BlockKey, offset: u64, buf: &mut [u8]) -> bool {
+        self.inner.try_read_cached_range(key, offset, buf).await
+    }
+
     async fn warm_range(&self, key: BlockKey, offset: u64, len: usize) -> anyhow::Result<()> {
         self.inner.warm_range(key, offset, len).await
     }

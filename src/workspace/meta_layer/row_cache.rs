@@ -180,6 +180,7 @@ impl ReadViewKey {
 pub(super) enum RowKey {
     Inode(i64),
     Dentry(i64, Vec<u8>),
+    Directory([LayerId; 2], i64),
     Xattr(i64, Vec<u8>),
     Permission(i64),
     Paths(i64),

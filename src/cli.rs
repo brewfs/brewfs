@@ -1456,6 +1456,7 @@ where
             && !reuse_writeback_stage,
         persistent_slice_cache_dir: reuse_writeback_stage.then(|| cache.cache_root.join("chunks")),
         create_only_writes,
+        coalesce_cold_header_range: true,
         ..BlockStoreConfig::default()
     };
     if cache.read_memory_bytes == 0 {
@@ -2150,8 +2151,21 @@ where
                 .workspace_writeback_root(writeback_root)
                 .workspace_writer_epoch(mount_view.holder_generation);
         session.as_ref().expect("mount session retained").initialize_packed_writeback_identity(&vfs_config).await?;
+        let workspace_keep_cache = match std::env::var("BREWFS_WORKSPACE_KEEP_CACHE") {
+            Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+            Err(_) => !packed,
+        };
+        let workspace_posix_acl = std::env::var("BREWFS_FUSE_POSIX_ACL")
+            .ok()
+            .is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
         let fs = VFS::from_workspace_components(vfs_config, block_store, meta_layer.clone())?
-            .with_fuse_keep_cache(args.fuse_keep_cache);
+            .with_fuse_keep_cache(args.fuse_keep_cache.or_else(|| workspace_keep_cache.then_some(true)))
+            .with_fuse_posix_acl((!packed).then_some(workspace_posix_acl));
         fs.set_fuse_cache_ttl(Duration::from_millis(args.fuse_cache_ttl_ms));
         let stats_installed = meta_layer.install_workspace_stats(fs.stats());
         if cfg!(any(test, feature = "observability")) && !stats_installed {

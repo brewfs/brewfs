@@ -110,6 +110,11 @@ pub trait BlockStore: Send + Sync {
         None
     }
 
+    /// Copy a complete range already in local block/page cache into `buf`.
+    async fn try_read_cached_range(&self, _key: BlockKey, _offset: u64, _buf: &mut [u8]) -> bool {
+        false
+    }
+
     /// Warm a block range into the store's read cache without copying into a caller buffer.
     async fn warm_range(&self, key: BlockKey, offset: u64, len: usize) -> anyhow::Result<()> {
         let mut buf = vec![0u8; len];
@@ -595,6 +600,9 @@ pub struct BlockStoreConfig {
     /// this declaration the reader keeps the versioned namespace selection but
     /// uses a full GET so the frame header can select the actual decoder.
     pub versioned_objects_uncompressed: bool,
+    /// Coalesce the 4-byte versioned frame header probe and first-page range
+    /// read into one object-store Range GET on cold small reads.
+    pub coalesce_cold_header_range: bool,
 }
 
 impl Default for BlockStoreConfig {
@@ -622,6 +630,7 @@ impl Default for BlockStoreConfig {
             create_only_writes: false,
             versioned_objects_only: false,
             versioned_objects_uncompressed: false,
+            coalesce_cold_header_range: false,
         }
     }
 }
@@ -1109,6 +1118,109 @@ impl<B: ObjectBackend + 'static> ObjectBlockStore<B> {
         Ok(*layout)
     }
 
+    async fn try_coalesced_cold_header_range(
+        &self,
+        key: BlockKey,
+        key_str: &str,
+        offset: u64,
+        buf: &mut [u8],
+        prefetch_sequential: bool,
+        allow_range_prefetch: bool,
+    ) -> anyhow::Result<bool> {
+        let len = buf.len();
+        let page_size = self.page_cache.page_size();
+        if page_size == 0 || len == 0 {
+            return Ok(false);
+        }
+        let end_page = (offset as usize + len - 1) / page_size;
+        let range_end = ((end_page + 1) * page_size).min(self.config.block_size);
+        let versioned_key = Self::versioned_key_for(key);
+        let mut raw = vec![0u8; PERSISTED_HEADER_LEN + range_end];
+        self.bandwidth.acquire_download(raw.len()).await;
+        let started = Instant::now();
+        let read_len = Self::observed_range(
+            &self.client,
+            ReadClass::NativePayload,
+            &versioned_key,
+            0,
+            &mut raw,
+        )
+        .await
+        .map_err(|error| {
+            anyhow::anyhow!("object store range read failed: {versioned_key}, {error:?}")
+        })?;
+        self.object_metrics
+            .record_get(read_len as u64, started.elapsed());
+        if read_len == 0 {
+            self.format_cache.insert(key, ObjectLayout::Legacy).await;
+            return Ok(false);
+        }
+        if read_len < PERSISTED_HEADER_LEN {
+            anyhow::bail!(
+                "truncated versioned block header for {versioned_key}: read {read_len} of {PERSISTED_HEADER_LEN} bytes"
+            );
+        }
+        let validation = self.client.begin_validation(ReadClass::NativeIndex);
+        let compression = match parse_persisted_header(&raw[..PERSISTED_HEADER_LEN]) {
+            PersistedHeader::Framed(compression) => compression,
+            PersistedHeader::Incomplete => unreachable!("header buffer is complete"),
+            PersistedHeader::NotFramed => {
+                if let Some(validation) = validation {
+                    validation.fail(FailureClass::Schema);
+                }
+                anyhow::bail!("missing versioned block header for {versioned_key}")
+            }
+            PersistedHeader::Invalid => {
+                if let Some(validation) = validation {
+                    validation.fail(FailureClass::Schema);
+                }
+                anyhow::bail!("unsupported versioned block header for {versioned_key}")
+            }
+        };
+        if let Some(validation) = validation {
+            validation.succeed();
+        }
+        let layout = ObjectLayout::Versioned(compression);
+        self.format_cache.insert(key, layout).await;
+        if !matches!(compression, Compression::None) {
+            return Ok(false);
+        }
+
+        let payload = Bytes::copy_from_slice(&raw[PERSISTED_HEADER_LEN..read_len]);
+        let start_usize = offset as usize;
+        let total_read = payload.len().saturating_sub(start_usize).min(len);
+        if total_read > 0 {
+            buf[..total_read].copy_from_slice(&payload[start_usize..start_usize + total_read]);
+        }
+        self.client
+            .read_event(ReadClass::NativePayload, ReadEvent::FetchLeader);
+        self.object_metrics.record_read_range_get();
+        self.object_metrics.record_read_page_cache_miss();
+        require_complete_read(key, offset, len, total_read)?;
+
+        for page_idx in 0..=end_page {
+            let page_start = page_idx * page_size;
+            if page_start < payload.len() {
+                let page_end = (page_start + page_size).min(payload.len());
+                self.page_cache
+                    .insert(
+                        (key.0, key.1, page_idx as u32),
+                        payload.slice(page_start..page_end),
+                    )
+                    .await;
+            }
+        }
+        let dense_slice = self.read_fetch_policy == ReadFetchPolicy::Sparse
+            && self.sparse_miss_makes_slice_dense(key.0);
+        if self.allow_range_background_prefetch(key, prefetch_sequential)
+            && !self.try_promote_page_cache_to_block_cache(key).await
+            && (allow_range_prefetch || dense_slice)
+        {
+            self.prefetch_full_block_background(key, key_str.to_string(), versioned_key, layout);
+        }
+        Ok(true)
+    }
+
     fn actual_object_layout(layout: ObjectLayout, bytes: &[u8]) -> ObjectLayout {
         match layout {
             ObjectLayout::Versioned(_) => match parse_persisted_header(bytes) {
@@ -1206,7 +1318,13 @@ impl<B: ObjectBackend + 'static> ObjectBlockStore<B> {
             let Some(page) = self.page_cache.get(&(key.0, key.1, page_idx as u32)).await else {
                 return false;
             };
+            if page_idx + 1 < page_count && page.len() < page_size {
+                return false;
+            }
             block.extend_from_slice(page.as_ref());
+        }
+        if block.len() < self.config.block_size {
+            return false;
         }
         block.truncate(self.config.block_size);
 
@@ -1487,6 +1605,92 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
         Some(data)
     }
 
+    async fn try_read_cached_range(&self, key: BlockKey, offset: u64, buf: &mut [u8]) -> bool {
+        let len = buf.len();
+        if len == 0 {
+            return true;
+        }
+        let key_str = Self::key_for(key);
+        let full_block_read = offset == 0 && len >= self.config.block_size;
+        if !full_block_read
+            && self
+                .block_cache
+                .get_range_into(&key_str, offset as usize, buf)
+                .await
+                .is_some()
+        {
+            self.client
+                .read_event(ReadClass::NativePayload, ReadEvent::CacheHit);
+            self.object_metrics.record_read_block_cache_hit();
+            return true;
+        }
+        if full_block_read && let Some(cached) = self.block_cache.get(&key_str).await {
+            let offset_usize = offset as usize;
+            if cached.len().saturating_sub(offset_usize) >= len {
+                self.client
+                    .read_event(ReadClass::NativePayload, ReadEvent::CacheHit);
+                self.object_metrics.record_read_block_cache_hit();
+                buf.copy_from_slice(&cached[offset_usize..offset_usize + len]);
+                return true;
+            }
+        }
+        if self
+            .read_persistent_slice_cache(key, offset, buf)
+            .await
+            .is_some()
+        {
+            self.client
+                .read_event(ReadClass::NativePayload, ReadEvent::CacheHit);
+            self.object_metrics.record_read_block_cache_hit();
+            return true;
+        }
+        let page_size = self.page_cache.page_size();
+        if page_size > 0 && len <= self.config.range_size_threshold() {
+            let start_page = offset as usize / page_size;
+            let end_page = (offset as usize + len - 1) / page_size;
+            let mut cached_pages = Vec::with_capacity(end_page - start_page + 1);
+            for page_idx in start_page..=end_page {
+                let page_start = page_idx * page_size;
+                let requested_end = if page_idx == end_page {
+                    (offset as usize + len).saturating_sub(page_start)
+                } else {
+                    (page_start + page_size).min(self.config.block_size) - page_start
+                };
+                let Some(page) = self.page_cache.get(&(key.0, key.1, page_idx as u32)).await else {
+                    cached_pages.clear();
+                    break;
+                };
+                if page.len() < requested_end {
+                    cached_pages.clear();
+                    break;
+                }
+                cached_pages.push(page);
+            }
+            if !cached_pages.is_empty() {
+                for (page_idx, page_data) in (start_page..=end_page).zip(cached_pages) {
+                    let page_start = page_idx * page_size;
+                    let copy_start = if page_idx == start_page {
+                        offset as usize - page_start
+                    } else {
+                        0
+                    };
+                    let requested_end = if page_idx == end_page {
+                        (offset as usize + len).saturating_sub(page_start)
+                    } else {
+                        (page_start + page_size).min(self.config.block_size) - page_start
+                    };
+                    let copy_len = requested_end - copy_start;
+                    let output_start = page_start + copy_start - offset as usize;
+                    buf[output_start..output_start + copy_len]
+                        .copy_from_slice(&page_data[copy_start..requested_end]);
+                }
+                self.object_metrics.record_read_page_cache_hit();
+                return true;
+            }
+        }
+        false
+    }
+
     async fn warm_range(&self, key: BlockKey, offset: u64, len: usize) -> anyhow::Result<()> {
         if len == 0 {
             return Ok(());
@@ -1730,11 +1934,21 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
             let end_page = (offset as usize + len - 1) / page_size;
             let mut cached_pages = Vec::with_capacity(end_page - start_page + 1);
             for page_idx in start_page..=end_page {
+                let page_start = page_idx * page_size;
+                let requested_end = if page_idx == end_page {
+                    (offset as usize + len).saturating_sub(page_start)
+                } else {
+                    (page_start + page_size).min(self.config.block_size) - page_start
+                };
                 let cache_key: PageKey = (key.0, key.1, page_idx as u32);
                 let Some(page) = self.page_cache.get(&cache_key).await else {
                     cached_pages.clear();
                     break;
                 };
+                if page.len() < requested_end {
+                    cached_pages.clear();
+                    break;
+                }
                 cached_pages.push(page);
             }
 
@@ -1790,6 +2004,25 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
             return require_complete_read(key, offset, len, copy_len);
         }
 
+        if can_try_object_ranges
+            && self.config.coalesce_cold_header_range
+            && !self.config.versioned_objects_only
+            && (offset as usize) < self.page_cache.page_size()
+            && self.format_cache.get(&key).await.is_none()
+            && self
+                .try_coalesced_cold_header_range(
+                    key,
+                    &key_str,
+                    offset,
+                    buf,
+                    prefetch_sequential,
+                    allow_range_prefetch,
+                )
+                .await?
+        {
+            return Ok(());
+        }
+
         // Only small reads need a layout decision before joining the full-read
         // flight. Keeping the full-read probe inside that flight lets a
         // concurrent small read piggyback instead of issuing its own probe.
@@ -1821,8 +2054,16 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
             let mut pages: Vec<Option<Bytes>> = Vec::with_capacity(end_page - start_page + 1);
 
             for page_idx in start_page..=end_page {
+                let page_start = page_idx * page_size;
+                let requested_end = if page_idx == end_page {
+                    (offset as usize + len).saturating_sub(page_start)
+                } else {
+                    (page_start + page_size).min(self.config.block_size) - page_start
+                };
                 let cache_key: PageKey = (key.0, key.1, page_idx as u32);
-                if let Some(cached) = page_cache.get(&cache_key).await {
+                if let Some(cached) = page_cache.get(&cache_key).await
+                    && cached.len() >= requested_end
+                {
                     tracing::Span::current().record("strategy", "page_cache_hit");
                     pages.push(Some(cached));
                 } else {
@@ -1871,20 +2112,6 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
                             })?;
                             object_metrics.record_get(read_len as u64, started.elapsed());
                             let fetched = Bytes::copy_from_slice(&target[..read_len]);
-
-                            for page_idx in start_page..=end_page {
-                                let page_start = (page_idx - start_page) * page_size;
-                                if page_start + page_size <= fetched.len() {
-                                    let page_end = page_start + page_size;
-                                    page_cache
-                                        .insert(
-                                            (key.0, key.1, page_idx as u32),
-                                            fetched.slice(page_start..page_end),
-                                        )
-                                        .await;
-                                }
-                            }
-
                             Ok::<_, anyhow::Error>(fetched)
                         }
                     })
@@ -1911,6 +2138,20 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
                 self.object_metrics.record_read_range_get();
                 self.object_metrics.record_read_page_cache_miss();
                 require_complete_read(key, offset, len, total_read)?;
+                if is_leader {
+                    for page_idx in start_page..=end_page {
+                        let page_start = (page_idx - start_page) * page_size;
+                        if page_start < fetched.len() {
+                            let page_end = (page_start + page_size).min(fetched.len());
+                            page_cache
+                                .insert(
+                                    (key.0, key.1, page_idx as u32),
+                                    fetched.slice(page_start..page_end),
+                                )
+                                .await;
+                        }
+                    }
+                }
                 let dense_slice = self.read_fetch_policy == ReadFetchPolicy::Sparse
                     && self.sparse_miss_makes_slice_dense(key.0);
                 if self.allow_range_background_prefetch(key, prefetch_sequential)
@@ -1922,6 +2163,7 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
                 return Ok(());
             }
 
+            let mut cold_pages: Vec<(usize, Bytes)> = Vec::new();
             let mut page_idx = start_page;
             while page_idx <= end_page {
                 if pages[page_idx - start_page].is_some() {
@@ -1964,24 +2206,6 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
                         object_metrics.record_get(read_len as u64, started.elapsed());
                         range_buf.truncate(read_len);
                         let fetched = Bytes::from(range_buf);
-
-                        // Admission copies each slice into a page allocation;
-                        // only in-flight readers share the contiguous response.
-                        for page_idx in run_start..=run_end {
-                            let page_start = page_idx * page_size;
-                            let page_end = (page_start + page_size).min(block_size);
-                            let local_start = page_start - range_start;
-                            let page_len = page_end - page_start;
-                            if local_start + page_len <= fetched.len() {
-                                page_cache
-                                    .insert(
-                                        (key.0, key.1, page_idx as u32),
-                                        fetched.slice(local_start..local_start + page_len),
-                                    )
-                                    .await;
-                            }
-                        }
-
                         Ok::<_, anyhow::Error>(fetched)
                     })
                     .await
@@ -1994,13 +2218,11 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
                     let page_end = (page_start + page_size).min(self.config.block_size);
                     let local_start = page_start - run_start * page_size;
                     let page_len = page_end - page_start;
-                    let page = if let Some(cached) =
-                        page_cache.get(&(key.0, key.1, page_idx as u32)).await
-                    {
-                        cached
-                    } else if local_start < fetched.len() {
+                    let page = if local_start < fetched.len() {
                         let local_end = (local_start + page_len).min(fetched.len());
-                        fetched.slice(local_start..local_end)
+                        let slice = fetched.slice(local_start..local_end);
+                        cold_pages.push((page_idx, slice.clone()));
+                        slice
                     } else {
                         Bytes::new()
                     };
@@ -2045,6 +2267,11 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
                 self.object_metrics.record_read_page_cache_hit();
             }
             require_complete_read(key, offset, len, total_read)?;
+            for (page_idx, page) in cold_pages {
+                page_cache
+                    .insert((key.0, key.1, page_idx as u32), page)
+                    .await;
+            }
             let dense_slice = range_missed
                 && self.read_fetch_policy == ReadFetchPolicy::Sparse
                 && self.sparse_miss_makes_slice_dense(key.0);
@@ -2740,6 +2967,86 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(tail_range, [9u8; 24]);
+
+        let ops_after_cold = store.object_metrics.snapshot().get_ops;
+        let mut warm_tail = [0u8; 24];
+        assert!(
+            store
+                .try_read_cached_range((605, 0), 1000, &mut warm_tail)
+                .await
+        );
+        assert_eq!(warm_tail, [9u8; 24]);
+        assert_eq!(store.object_metrics.snapshot().get_ops, ops_after_cold);
+    }
+
+    #[tokio::test]
+    async fn coalesced_cold_header_range_serves_uncompressed_in_one_get_and_falls_back_safely() {
+        let object_dir = tempfile::tempdir().unwrap();
+        let cache_dir = tempfile::tempdir().unwrap();
+        let store = ObjectBlockStore::new_with_configs_async(
+            ObjectClient::new(LocalFsBackend::new(object_dir.path())),
+            ChunksCacheConfig::with_budgets(8 << 20, 0, cache_dir.path().to_path_buf()),
+            BlockStoreConfig {
+                compression: Compression::None,
+                range_background_prefetch: false,
+                coalesce_cold_header_range: true,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+
+        let uncompressed = vec![42u8; 3000];
+        let p1 = object_dir
+            .path()
+            .join(ObjectBlockStore::<LocalFsBackend>::versioned_key_for((
+                701, 0,
+            )));
+        tokio::fs::create_dir_all(p1.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(
+            &p1,
+            encode_persisted_block(&uncompressed, Compression::None),
+        )
+        .await
+        .unwrap();
+
+        let mut out = vec![0u8; 1024];
+        store.read_range((701, 0), 0, &mut out).await.unwrap();
+        assert_eq!(out, vec![42u8; 1024]);
+        assert_eq!(
+            store.object_metrics.snapshot().get_ops,
+            1,
+            "cold uncompressed small read must issue a single range GET"
+        );
+        let mut out_warm = vec![0u8; 512];
+        store
+            .read_range((701, 0), 2048, &mut out_warm)
+            .await
+            .unwrap();
+        assert_eq!(out_warm, vec![42u8; 512]);
+        assert_eq!(
+            store.object_metrics.snapshot().get_ops,
+            1,
+            "second read within cached short page must avoid object storage"
+        );
+
+        let compressed = vec![55u8; 8192];
+        let p2 = object_dir
+            .path()
+            .join(ObjectBlockStore::<LocalFsBackend>::versioned_key_for((
+                702, 0,
+            )));
+        tokio::fs::create_dir_all(p2.parent().unwrap())
+            .await
+            .unwrap();
+        tokio::fs::write(&p2, encode_persisted_block(&compressed, Compression::Lz4))
+            .await
+            .unwrap();
+        let mut out_lz4 = vec![0u8; 1024];
+        store.read_range((702, 0), 0, &mut out_lz4).await.unwrap();
+        assert_eq!(out_lz4, vec![55u8; 1024]);
     }
 
     #[tokio::test]
