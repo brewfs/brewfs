@@ -563,4 +563,61 @@ mod extent_compaction_tests {
             assert!(store.backend.cas_checks.lock().await.is_empty());
         }
     }
+
+    async fn run_extent_compaction_page_profile(short_page_is_end: bool, page_cap: u64) -> u64 {
+        let backend = MemoryBackend::default();
+        backend
+            .short_scan_end
+            .store(short_page_is_end, Ordering::SeqCst);
+        backend.test_scan_page_cap.store(page_cap, Ordering::SeqCst);
+        let (store, workspace, _, _) = initialized_with_backend(backend).await;
+        let head = store.load_layer(workspace.head_layer_id).await.unwrap();
+        let old_rows = (0..3_u64)
+            .map(|index| {
+                DataExtentDelta::data(head.layer_id, 2, 0, index * 4, 4, 100 + index, 0, index + 1)
+            })
+            .collect::<Vec<_>>();
+        {
+            let mut records = store.backend.records.lock().await;
+            for row in &old_rows {
+                records.insert(extent_key(row), encode(row).unwrap());
+            }
+        }
+        let mut incoming = hole(head.layer_id, 0, 64);
+        incoming.sequence = 4;
+        let mut writes = vec![put(extent_key(&incoming), &incoming).unwrap()];
+        store.backend.scans.store(0, Ordering::SeqCst);
+        let _admissions = store
+            .compact_extent_history(&head, None, DELTA_SCAN_MAX_ROWS, &mut writes)
+            .await
+            .unwrap();
+        let deleted = writes
+            .iter()
+            .filter_map(|write| match write {
+                KvWrite::Delete { key } => Some(key.clone()),
+                KvWrite::Put { .. } => None,
+            })
+            .collect::<std::collections::BTreeSet<_>>();
+        for row in &old_rows {
+            assert!(
+                deleted.contains(&extent_key(row)),
+                "compaction must decode and retire every scanned row, including the page's last row"
+            );
+        }
+        store.backend.scans.load(Ordering::SeqCst)
+    }
+
+    #[tokio::test]
+    async fn redis_short_compaction_page_decodes_its_last_row_and_stops() {
+        // The short page is a complete Redis range result. The writable head
+        // page ends after its three rows; only the empty lower-layer page follows.
+        assert_eq!(run_extent_compaction_page_profile(true, 0).await, 2);
+    }
+
+    #[tokio::test]
+    async fn unguaranteed_short_compaction_page_continues_to_the_next_page() {
+        // This backend returns two rows per call but does not promise that a
+        // short page is EOF. Compaction must read the remaining row and empty page.
+        assert_eq!(run_extent_compaction_page_profile(false, 2).await, 4);
+    }
 }

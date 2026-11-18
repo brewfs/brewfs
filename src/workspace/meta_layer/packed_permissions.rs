@@ -25,18 +25,21 @@ impl std::ops::Deref for MutationVersion {
 }
 
 impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
-    /// Native open copies one inode back: its policy and commit version must
-    /// come from the same atomic target snapshot, not a separate root read.
-    /// The caller awaits this inside its retry body so a backend Busy result
-    /// retains the target permission read's existing retry behavior.
-    pub(super) async fn retain_native_open_mutation(
+    /// Native inode mutations read the target and its version in one snapshot.
+    /// Packed mutations retain their version guard through the target read and commit.
+    pub(super) async fn retain_inode_mutation(
         &self,
         ino: i64,
+        packed_version: Option<MutationVersion>,
     ) -> Result<(MutationVersion, PermissionInode), MetaError> {
+        if let Some(version) = packed_version {
+            let permission = self.permission_inode(&version, ino).await?;
+            return Ok((version, permission));
+        }
         if self.packed_lower().is_some() {
             return Err(workspace_to_meta(WorkspaceError::Fenced));
         }
-        let snapshot = self.permission_snapshot(vec![ino], None).await?;
+        let snapshot = self.permission_snapshot_once(vec![ino], None).await?;
         let permission = Self::decode_permission_inode(&snapshot, ino)?;
         Ok((
             MutationVersion {

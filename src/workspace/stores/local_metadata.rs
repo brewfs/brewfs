@@ -691,11 +691,50 @@ impl WorkspaceKvBackend for LocalMetadataBackend {
     fn supports_consistent_reads(&self) -> bool {
         self.remote.supports_consistent_reads()
     }
+    fn single_request_permission_snapshot(&self) -> bool {
+        self.core.is_none() && self.remote.single_request_permission_snapshot()
+    }
+    async fn native_lookup_values(
+        &self,
+        keys: &super::kv_backend::NativeLookupKeys,
+    ) -> Result<Option<super::kv_backend::NativeLookupValues>, WorkspaceError> {
+        if self.core.is_some() {
+            return Ok(None);
+        }
+        self.remote.native_lookup_values(keys).await
+    }
+    fn supports_timed_point_prefetch(&self) -> bool {
+        self.core.is_none() && self.remote.supports_timed_point_prefetch()
+    }
+    async fn try_get_many_with_time_bounded(
+        &self,
+        keys: &[Vec<u8>],
+        limits: KvReadLimits,
+    ) -> Result<Option<(Vec<Option<Vec<u8>>>, i64)>, WorkspaceError> {
+        if self.core.is_some() {
+            return Ok(None);
+        }
+        self.remote
+            .try_get_many_with_time_bounded(keys, limits)
+            .await
+    }
     fn short_scan_page_is_end(&self) -> bool {
         self.remote.short_scan_page_is_end()
     }
     fn scan_page_record_limit(&self, limits: KvReadLimits) -> Result<usize, WorkspaceError> {
         self.remote.scan_page_record_limit(limits)
+    }
+    async fn small_extent_snapshot(
+        &self,
+        generations: &[Vec<u8>],
+        prefixes: &[Vec<u8>],
+    ) -> Result<Option<super::kv_backend::SmallExtentSnapshot>, WorkspaceError> {
+        if self.core.is_some() {
+            return Ok(None);
+        }
+        self.remote
+            .small_extent_snapshot(generations, prefixes)
+            .await
     }
     fn native_gc_metadata_page_quota(&self) -> Option<usize> {
         self.remote.native_gc_metadata_page_quota()

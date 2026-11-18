@@ -900,12 +900,36 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         &self,
         ino: i64,
     ) -> Result<Resolution<InodeDelta>, MetaError> {
+        self.resolve_inode_rows(ino, false).await
+    }
+
+    async fn resolve_inode_rows(
+        &self,
+        ino: i64,
+        prefetch_permissions: bool,
+    ) -> Result<Resolution<InodeDelta>, MetaError> {
         let chain = self.chain().await?;
         let cache = self.upper_row_cache();
         let rows = match cache.and_then(|cache| cache.get(&row_cache::RowKey::Inode(ino))) {
             Some(row_cache::RowValue::Inode(rows)) => rows,
             _ => {
                 let ticket = cache.map(row_cache::UpperRowCache::ticket);
+                if prefetch_permissions
+                    && let (Some(cache), Some(ticket)) = (cache, ticket)
+                    && let Ok(snapshot) = self.cached_permission_snapshot(ino).await
+                {
+                    let result = resolve_inode_state(&snapshot.layers, &snapshot.inodes, ino)
+                        .map_err(workspace_to_meta)?
+                        .map(|resolved| resolved.inode);
+                    cache.insert(
+                        ticket,
+                        row_cache::RowKey::Inode(ino),
+                        row_cache::RowValue::Inode(row_cache::Retained::new(
+                            snapshot.inodes.clone(),
+                        )),
+                    );
+                    return Ok(result);
+                }
                 let rows = row_cache::Retained::new(
                     self.store
                         .get_inode_deltas(InodeQuery {
@@ -1157,6 +1181,15 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         parent: i64,
         name: &[u8],
     ) -> Result<Option<ResolvedDentry>, MetaError> {
+        self.resolve_dentry_for_lookup(parent, name, false).await
+    }
+
+    async fn resolve_dentry_for_lookup(
+        &self,
+        parent: i64,
+        name: &[u8],
+        with_attr: bool,
+    ) -> Result<Option<ResolvedDentry>, MetaError> {
         let fence = self.packed_metadata_fence().await?;
         let chain = self.chain().await?;
         let cache = self.upper_row_cache();
@@ -1165,8 +1198,42 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             Some(row_cache::RowValue::Dentry(rows)) => rows,
             _ => {
                 let ticket = cache.map(row_cache::UpperRowCache::ticket);
-                let rows = row_cache::Retained::new(
+                let lookup = if with_attr
+                    && self.packed_lower().is_none()
+                    && self.store.single_request_permission_snapshot()
+                    && cache.is_some()
+                    && self.lease_validity.is_some()
+                    && self.row_caches_authoritative()
+                    && chain.len() == 2
+                {
                     self.store
+                        .native_lookup_rows([chain[0].layer_id, chain[1].layer_id], parent, name)
+                        .await
+                        .map_err(workspace_to_meta)?
+                } else {
+                    None
+                };
+                let rows = row_cache::Retained::new(match lookup {
+                    Some(lookup) => {
+                        if let (Some(cache), Some(ticket), Some((ino, snapshot))) =
+                            (cache, ticket, lookup.target)
+                        {
+                            let inode_rows = row_cache::Retained::new(snapshot.inodes.clone());
+                            cache.insert(
+                                ticket,
+                                row_cache::RowKey::Permission(ino),
+                                row_cache::RowValue::Permission(row_cache::Retained::new(snapshot)),
+                            );
+                            cache.insert(
+                                ticket,
+                                row_cache::RowKey::Inode(ino),
+                                row_cache::RowValue::Inode(inode_rows),
+                            );
+                        }
+                        lookup.dentries
+                    }
+                    None => self
+                        .store
                         .get_dentry_deltas(DentryQuery {
                             layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
                             parent_ino: parent,
@@ -1174,7 +1241,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                         })
                         .await
                         .map_err(workspace_to_meta)?,
-                );
+                });
                 if let (Some(cache), Some(ticket)) = (cache, ticket) {
                     cache.insert(ticket, key, row_cache::RowValue::Dentry(rows.clone()));
                 }
@@ -1244,23 +1311,31 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         inodes: Vec<i64>,
         dentry: Option<(i64, Vec<u8>)>,
     ) -> Result<PermissionSnapshot, MetaError> {
-        let snapshot = kernel_cache::retry_busy_metadata_read(|| async {
-            if let Some(lower) = self.packed_lower() {
-                self.merged_packed_permission_snapshot(lower, inodes.clone(), dentry.clone())
-                    .await
-            } else {
-                let chain = self.chain().await?;
-                self.store
-                    .read_permission_snapshot(PermissionSnapshotQuery {
-                        layer_ids: [chain[0].layer_id, chain[1].layer_id],
-                        inodes: inodes.clone(),
-                        dentry: dentry.clone(),
-                    })
-                    .await
-                    .map_err(workspace_to_meta)
-            }
+        kernel_cache::retry_busy_metadata_read(|| {
+            self.permission_snapshot_once(inodes.clone(), dentry.clone())
         })
-        .await?;
+        .await
+    }
+
+    async fn permission_snapshot_once(
+        &self,
+        inodes: Vec<i64>,
+        dentry: Option<(i64, Vec<u8>)>,
+    ) -> Result<PermissionSnapshot, MetaError> {
+        let snapshot = if let Some(lower) = self.packed_lower() {
+            self.merged_packed_permission_snapshot(lower, inodes.clone(), dentry)
+                .await?
+        } else {
+            let chain = self.chain().await?;
+            self.store
+                .read_permission_snapshot(PermissionSnapshotQuery {
+                    layer_ids: [chain[0].layer_id, chain[1].layer_id],
+                    inodes: inodes.clone(),
+                    dentry,
+                })
+                .await
+                .map_err(workspace_to_meta)?
+        };
         // Retain only bounded topology hints across permission-cache eviction.
         // A stale hint may fetch an unnecessary row but cannot authorize a walk.
         for ino in inodes {
@@ -1758,10 +1833,14 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
     ) -> Result<FileAttr, MetaError> {
         let _mutation_guard = self.mutation_gate.lock().await;
         for attempt in 0..64 {
-            let expected_layers = self.mutation_version().await?;
+            let packed_version = if self.packed_lower().is_some() {
+                Some(self.mutation_version().await?)
+            } else {
+                None
+            };
             let result = async {
-                let (mut inode, access, _, control) =
-                    self.permission_inode(&expected_layers, ino).await?;
+                let (expected_layers, (mut inode, access, _, control)) =
+                    self.retain_inode_mutation(ino, packed_version).await?;
                 let mut xattrs = Vec::new();
                 let write_handle = crate::meta::layer::setattr_write_handle_authorizes(ino)
                     && req.size.is_some()
@@ -2687,12 +2766,22 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
     ) -> Result<Option<(i64, FileAttr)>, MetaError> {
         validate_name_bytes(name)?;
         let fence = self.packed_metadata_fence().await?;
-        let result = match self.resolve_dentry_entry(parent, name).await? {
+        let result = match self.resolve_dentry_for_lookup(parent, name, true).await? {
             Some(entry) => {
-                let attr = self
-                    .stat(entry.ino)
-                    .await?
-                    .ok_or(MetaError::NotFound(entry.ino))?;
+                let attr = if self.packed_lower().is_none()
+                    && entry.entry_type == file_type_code(FileType::File)
+                    && self.store.single_request_permission_snapshot()
+                {
+                    self.resolve_inode_rows(entry.ino, true)
+                        .await?
+                        .into_option()
+                        .as_ref()
+                        .map(file_attr)
+                        .transpose()?
+                } else {
+                    self.stat(entry.ino).await?
+                }
+                .ok_or(MetaError::NotFound(entry.ino))?;
                 Some((entry.ino, attr))
             }
             None => None,
@@ -3493,17 +3582,9 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
                 None
             };
             let result = async {
-                let native_version;
-                let (expected_layers, (mut inode, access, _, control)) = match packed_version
-                    .as_ref()
-                {
-                    Some(version) => (version, self.permission_inode(version, ino).await?),
-                    None => {
-                        let (version, permission) = self.retain_native_open_mutation(ino).await?;
-                        native_version = version;
-                        (&native_version, permission)
-                    }
-                };
+                let (version, (mut inode, access, _, control)) =
+                    self.retain_inode_mutation(ino, packed_version).await?;
+                let expected_layers = &version;
                 if let Some(actor) = crate::meta::layer::namespace_actor() {
                     let bits = flags.bits() & OpenFlags::RDWR.bits();
                     let requested = crate::meta::layer::open_access_mask().unwrap_or(
@@ -4331,17 +4412,19 @@ impl<W: WorkspaceStore + 'static> WorkspaceReadPlanProvider for WorkspaceMetaLay
             };
         }
         let chain = self.chain().await?;
-        let rows = self
-            .store
-            .get_extent_deltas(ExtentQuery {
-                layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
-                ino,
-                chunk_index,
-                range_start: plan_range.start,
-                range_end: plan_range.end,
-            })
-            .await
-            .map_err(workspace_to_meta)?;
+        let query = ExtentQuery {
+            layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
+            ino,
+            chunk_index,
+            range_start: plan_range.start,
+            range_end: plan_range.end,
+        };
+        let rows = if reuse_chunk_plan && chunk_index == 0 && inode.size <= 4096 {
+            self.store.get_small_file_extents(query).await
+        } else {
+            self.store.get_extent_deltas(query).await
+        }
+        .map_err(workspace_to_meta)?;
         let extents = resolve_extents(&chain, &rows, ino, chunk_index, plan_range)
             .map_err(workspace_to_meta)?;
         let segments = extents

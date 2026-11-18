@@ -1543,13 +1543,15 @@ where
     where
         F: FnMut(&mut LayerRecord, &mut Vec<KvWrite>) -> Result<R, WorkspaceError>,
     {
-        self.hot_mutation_for_version(guard, None, operation).await
+        self.hot_mutation_for_version(guard, None, &[], operation)
+            .await
     }
 
     async fn hot_mutation_for_version<R, F>(
         &self,
         guard: &HeadGuard,
         expected: Option<&[LayerRecord; 2]>,
+        derived_keys: &[Vec<u8>],
         mut operation: F,
     ) -> Result<R, WorkspaceError>
     where
@@ -1563,7 +1565,19 @@ where
             if let Some(expected) = expected {
                 keys.push(hot_layer_key(expected[1].layer_id));
             }
-            let (values, now) = self.backend.get_many_with_time(&keys).await?;
+            let mut prefetched = if expected.is_some()
+                && self.inode_blocks
+                && self.backend.supports_timed_point_prefetch()
+            {
+                self.native_commit_view(guard.workspace_id, &keys, derived_keys)
+                    .await?
+            } else {
+                None
+            };
+            let (values, now) = match &mut prefetched {
+                Some(view) => (std::mem::take(&mut view.guard_values), view.now),
+                None => self.backend.get_many_with_time(&keys).await?,
+            };
             let mut values = values.into_iter();
             let workspace_raw = values.next().flatten();
             let layer_raw = values.next().flatten();
@@ -1587,8 +1601,11 @@ where
             }
             let mut writes = Vec::new();
             let result = operation(&mut layer, &mut writes)?;
+            // Versioned mutations already compared both records of the validated
+            // two-layer chain. The commit checks the same sealed base again.
+            let checked_base = expected.map(|layers| &layers[1]);
             let _extent_compaction = self
-                .compact_extent_history(&layer, None, DELTA_SCAN_MAX_ROWS, &mut writes)
+                .compact_extent_history(&layer, checked_base, DELTA_SCAN_MAX_ROWS, &mut writes)
                 .await?;
             writes.push(put(layer_key.clone(), &layer)?);
             let mut checks = vec![
@@ -1611,15 +1628,25 @@ where
                     expected: base_raw,
                 });
             }
-            let _writer = self
-                .prepare_ordinary_writer_checks(guard, &lease, &mut checks)
-                .await?;
+            let (_writer, points) = match prefetched {
+                Some(view) => {
+                    checks.extend(view.checks);
+                    (view.writer, Some(view.derived))
+                }
+                None => (
+                    self.prepare_ordinary_writer_checks(guard, &lease, &mut checks)
+                        .await?,
+                    None,
+                ),
+            };
             let deadline = Some(_writer.deadline.map_or(lease.expires_at_ns, |deadline| {
                 deadline.min(lease.expires_at_ns)
             }));
-            let packet = self
-                .prepare_topology_packet(checks, writes, deadline)
-                .await?;
+            let prepare = self.prepare_topology_packet(checks, writes, deadline);
+            let packet = match points {
+                Some(points) => with_prefetched_points(points, prepare).await?,
+                None => prepare.await?,
+            };
             let committed = match self.commit_prepared_topology_packet(&packet).await {
                 Ok(committed) => committed,
                 // The temporal CAS rejected this packet without writing. Its
@@ -2435,6 +2462,66 @@ where
 
     fn supports_versioned_permissions(&self) -> bool {
         self.backend.supports_consistent_reads()
+    }
+
+    fn single_request_permission_snapshot(&self) -> bool {
+        self.backend.single_request_permission_snapshot()
+    }
+
+    async fn native_lookup_rows(
+        &self,
+        layers: [LayerId; 2],
+        parent: i64,
+        name: &[u8],
+    ) -> Result<Option<NativeLookupRows>, WorkspaceError> {
+        use super::kv_backend::NativeLookupKeys;
+        use crate::meta::posix_acl::{ACCESS_XATTR, DEFAULT_XATTR};
+        let keys = NativeLookupKeys {
+            dentries: layers.map(|layer| dentry_identity_key(layer, parent, name)),
+            layers: layers.map(hot_layer_key),
+            inode_prefixes: layers.map(inode_layer_prefix),
+            xattr_prefixes: layers.map(xattr_layer_prefix),
+            acl_suffixes: [ACCESS_XATTR, DEFAULT_XATTR, b"system.brewfs.acl".as_slice()]
+                .map(|suffix| hex::encode(suffix).into_bytes()),
+            name_len: name.len(),
+        };
+        let Some(values) = self.backend.native_lookup_values(&keys).await? else {
+            return Ok(None);
+        };
+        let mut dentries = Vec::new();
+        for (layer, raw) in layers.into_iter().zip(values.dentries) {
+            if let Some(raw) = raw {
+                let row: DentryDelta = decode(&raw)?;
+                if row.layer_id != layer || row.parent_ino != parent || row.name != name {
+                    return Ok(None);
+                }
+                dentries.push(row);
+            }
+        }
+        let target = values.target.and_then(|(ino, rows)| {
+            let selected = dentries.first()?;
+            if selected.validate().is_err()
+                || selected.op != DentryOp::Put
+                || selected.ino != Some(ino)
+                || selected.entry_type != Some(0)
+            {
+                return None;
+            }
+            // Attribute lookup can still succeed when permission enrichment
+            // is unavailable. Open performs its own permission check.
+            decode_permission_rows(
+                PermissionSnapshotQuery {
+                    layer_ids: layers,
+                    inodes: vec![ino],
+                    dentry: None,
+                },
+                rows,
+                10,
+            )
+            .ok()
+            .map(|snapshot| (ino, snapshot))
+        });
+        Ok(Some(NativeLookupRows { dentries, target }))
     }
 
     fn supports_packed_permissions(&self) -> bool {
@@ -3782,77 +3869,7 @@ where
             }
         }
         let raw = self.backend.get_many_consistent(&keys).await?;
-        if raw.len() != keys.len() {
-            return Err(WorkspaceError::CorruptMetadata(
-                "permission snapshot response length mismatch".into(),
-            ));
-        }
-        let mut raw = raw.into_iter();
-        let head: LayerRecord = raw
-            .next()
-            .flatten()
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .ok_or(WorkspaceError::LayerNotFound(request.layer_ids[0]))?;
-        let base: LayerRecord = raw
-            .next()
-            .flatten()
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .ok_or(WorkspaceError::LayerNotFound(request.layer_ids[1]))?;
-        let layers = [head, base];
-        validate_permission_layers(&layers)?;
-        if [layers[0].layer_id, layers[1].layer_id] != request.layer_ids {
-            return Err(WorkspaceError::CorruptMetadata(
-                "permission snapshot layer identity mismatch".into(),
-            ));
-        }
-        let mut snapshot = PermissionSnapshot {
-            layers,
-            inodes: Vec::new(),
-            xattrs: Vec::new(),
-            dentries: Vec::new(),
-        };
-        for ino in request.inodes {
-            for layer in request.layer_ids {
-                if let Some(value) = raw.next().flatten() {
-                    let row: InodeDelta = decode(&value)?;
-                    if row.layer_id != layer || row.ino != ino {
-                        return Err(WorkspaceError::CorruptMetadata(
-                            "permission inode identity mismatch".into(),
-                        ));
-                    }
-                    snapshot.inodes.push(row);
-                }
-                for name in [ACCESS_XATTR, DEFAULT_XATTR, b"system.brewfs.acl".as_slice()] {
-                    if let Some(value) = raw.next().flatten() {
-                        let row: XattrDelta = decode(&value)?;
-                        if row.layer_id != layer || row.ino != ino || row.name != name {
-                            return Err(WorkspaceError::CorruptMetadata(
-                                "permission xattr identity mismatch".into(),
-                            ));
-                        }
-                        snapshot.xattrs.push(row);
-                    }
-                }
-            }
-        }
-        if let Some((parent, name)) = request.dentry {
-            for layer in request.layer_ids {
-                if let Some(value) = raw.next().flatten() {
-                    let row: DentryDelta = decode(&value)?;
-                    if row.layer_id != layer || row.parent_ino != parent || row.name != name {
-                        return Err(WorkspaceError::CorruptMetadata(
-                            "permission dentry identity mismatch".into(),
-                        ));
-                    }
-                    snapshot.dentries.push(row);
-                }
-            }
-        }
-        Ok(snapshot)
+        decode_permission_rows(request, raw, keys.len())
     }
 
     async fn apply_permission_mutation(
@@ -3923,6 +3940,7 @@ where
         self.hot_mutation_for_version(
             &request.guard,
             Some(&request.expected_layers),
+            &[],
             |layer, writes| {
                 let range = allocate_layer_sequences(layer, count)?
                     .expect("permission mutation has records");
@@ -3959,9 +3977,18 @@ where
         request: VersionedMutation,
     ) -> Result<MutationResult, WorkspaceError> {
         let count = request.validate()?;
+        let derived = if self.inode_blocks
+            && self.backend.supports_timed_point_prefetch()
+            && request.extents.len() <= 16
+        {
+            packed_permissions::derived_prefetch_keys(&request, 16)
+        } else {
+            Vec::new()
+        };
         self.hot_mutation_for_version(
             &request.guard,
             Some(&request.expected_layers),
+            &derived,
             |layer, writes| {
                 let Some((first, last)) = allocate_layer_sequences(layer, count)? else {
                     return Ok(MutationResult {
@@ -4042,7 +4069,14 @@ where
         &self,
         request: ExtentQuery,
     ) -> Result<Vec<DataExtentDelta>, WorkspaceError> {
-        self.read_extent_deltas_consistent(request).await
+        self.read_extent_deltas_consistent(request, false).await
+    }
+
+    async fn get_small_file_extents(
+        &self,
+        request: ExtentQuery,
+    ) -> Result<Vec<DataExtentDelta>, WorkspaceError> {
+        self.read_extent_deltas_consistent(request, true).await
     }
 
     async fn get_xattr_deltas(
@@ -5990,6 +6024,85 @@ fn dentry_identity_key(layer: LayerId, parent_ino: i64, name: &[u8]) -> Vec<u8> 
     key
 }
 
+fn decode_permission_rows(
+    request: PermissionSnapshotQuery,
+    raw: Vec<Option<Vec<u8>>>,
+    expected_count: usize,
+) -> Result<PermissionSnapshot, WorkspaceError> {
+    use crate::meta::posix_acl::{ACCESS_XATTR, DEFAULT_XATTR};
+    if raw.len() != expected_count {
+        return Err(WorkspaceError::CorruptMetadata(
+            "permission snapshot response length mismatch".into(),
+        ));
+    }
+    let mut raw = raw.into_iter();
+    let head: LayerRecord = raw
+        .next()
+        .flatten()
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .ok_or(WorkspaceError::LayerNotFound(request.layer_ids[0]))?;
+    let base: LayerRecord = raw
+        .next()
+        .flatten()
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .ok_or(WorkspaceError::LayerNotFound(request.layer_ids[1]))?;
+    let layers = [head, base];
+    validate_permission_layers(&layers)?;
+    if [layers[0].layer_id, layers[1].layer_id] != request.layer_ids {
+        return Err(WorkspaceError::CorruptMetadata(
+            "permission snapshot layer identity mismatch".into(),
+        ));
+    }
+    let mut snapshot = PermissionSnapshot {
+        layers,
+        inodes: Vec::new(),
+        xattrs: Vec::new(),
+        dentries: Vec::new(),
+    };
+    for ino in request.inodes {
+        for layer in request.layer_ids {
+            if let Some(value) = raw.next().flatten() {
+                let row: InodeDelta = decode(&value)?;
+                if row.layer_id != layer || row.ino != ino {
+                    return Err(WorkspaceError::CorruptMetadata(
+                        "permission inode identity mismatch".into(),
+                    ));
+                }
+                snapshot.inodes.push(row);
+            }
+            for name in [ACCESS_XATTR, DEFAULT_XATTR, b"system.brewfs.acl".as_slice()] {
+                if let Some(value) = raw.next().flatten() {
+                    let row: XattrDelta = decode(&value)?;
+                    if row.layer_id != layer || row.ino != ino || row.name != name {
+                        return Err(WorkspaceError::CorruptMetadata(
+                            "permission xattr identity mismatch".into(),
+                        ));
+                    }
+                    snapshot.xattrs.push(row);
+                }
+            }
+        }
+    }
+    if let Some((parent, name)) = request.dentry {
+        for layer in request.layer_ids {
+            if let Some(value) = raw.next().flatten() {
+                let row: DentryDelta = decode(&value)?;
+                if row.layer_id != layer || row.parent_ino != parent || row.name != name {
+                    return Err(WorkspaceError::CorruptMetadata(
+                        "permission dentry identity mismatch".into(),
+                    ));
+                }
+                snapshot.dentries.push(row);
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
 fn inode_layer_prefix(layer: LayerId) -> Vec<u8> {
     format!("delta/inode/{}/", id_component(layer)).into_bytes()
 }
@@ -6244,6 +6357,8 @@ mod tests {
         mutate_on_timed_read: Arc<Mutex<Vec<KvWrite>>>,
         mutate_on_bounded_read_key: Arc<Mutex<Option<Vec<u8>>>>,
         mutate_after_extent_page: Arc<Mutex<Vec<KvWrite>>>,
+        short_scan_end: Arc<std::sync::atomic::AtomicBool>,
+        test_scan_page_cap: Arc<AtomicU64>,
     }
 
     // Each simulated catalog/process owns one explicit test mount ledger.
@@ -6378,6 +6493,9 @@ mod tests {
     impl WorkspaceKvBackend for MemoryBackend {
         fn supports_consistent_reads(&self) -> bool {
             true
+        }
+        fn short_scan_page_is_end(&self) -> bool {
+            self.short_scan_end.load(Ordering::SeqCst)
         }
         fn name(&self) -> &'static str {
             "workspace-memory-test"
@@ -6549,12 +6667,19 @@ mod tests {
         ) -> Result<Vec<KvEntry>, WorkspaceError> {
             limits.validate_scan_page(prefix, after)?;
             let mut records = self.records.lock().await;
+            let requested_page = limits.max_records.min(limits.max_data_requests);
+            let test_page_cap = self.test_scan_page_cap.load(Ordering::SeqCst) as usize;
+            let page_limit = if test_page_cap == 0 {
+                requested_page
+            } else {
+                requested_page.min(test_page_cap)
+            };
             let selected = || {
                 records
                     .range(prefix.to_vec()..)
                     .take_while(|(key, _)| key.starts_with(prefix))
                     .filter(|(key, _)| after.is_none_or(|after| key.as_slice() > after))
-                    .take(limits.max_records.min(limits.max_data_requests))
+                    .take(page_limit)
             };
             let mut total = 0usize;
             let mut response = 16usize;
@@ -9365,6 +9490,240 @@ mod tests {
             topology_state_from_checks(&checks),
             Err(WorkspaceError::Fenced)
         ));
+    }
+
+    #[tokio::test]
+    #[ignore = "requires BREWFS_TEST_REDIS_URL"]
+    async fn redis_native_commit_view_fences_writer_changes_in_exact_cas() {
+        let url = std::env::var("BREWFS_TEST_REDIS_URL")
+            .expect("BREWFS_TEST_REDIS_URL must point at an isolated Redis");
+        let namespace = format!("test{}", Uuid::now_v7().simple());
+        let backend_a = RedisWorkspaceBackend::connect(&url, &namespace)
+            .await
+            .unwrap();
+        let backend_b = RedisWorkspaceBackend::connect(&url, &namespace)
+            .await
+            .unwrap();
+        let store = KvWorkspaceStore::new(backend_a)
+            .with_inode_id_blocks()
+            .with_packed_reader_pin_budget(
+                crate::workspace::packed::snapshot::SnapshotMountBudget::defaults(),
+            );
+        store.initialize_workspace_schema().await.unwrap();
+        let mut request = create_request(0);
+        if cfg!(feature = "native-packed-base") {
+            request.volume_format = "native-workspace".into();
+            request.schema_version = 2;
+        }
+        let workspace = store.create_volume_root(request).await.unwrap();
+        let lease = store
+            .acquire_lease(AcquireLease {
+                workspace_id: workspace.workspace_id,
+                lease_id: LeaseId::new(),
+                holder_generation: 1,
+                ttl_ns: 120_000_000_000,
+            })
+            .await
+            .unwrap();
+        let guard = HeadGuard {
+            workspace_id: workspace.workspace_id,
+            expected_head_layer_id: workspace.head_layer_id,
+            expected_head_epoch: workspace.head_epoch,
+            lease_id: lease.lease_id,
+            holder_generation: lease.holder_generation,
+        };
+        let chain = store
+            .load_layer_chain(workspace.head_layer_id)
+            .await
+            .unwrap();
+        assert_eq!(chain.len(), 2);
+        let expected_layers = [chain[0].clone(), chain[1].clone()];
+        assert_eq!(expected_layers[1].state, LayerState::Sealed);
+
+        let derived_key = b"native-test/derived-row".to_vec();
+        let derived_value = b"derived-before-cas".to_vec();
+        assert!(
+            store
+                .backend
+                .compare_and_swap(
+                    &[],
+                    &[KvWrite::Put {
+                        key: derived_key.clone(),
+                        value: derived_value.clone(),
+                    }],
+                )
+                .await
+                .unwrap()
+        );
+
+        let guard_keys = vec![
+            hot_workspace_key(workspace.workspace_id),
+            hot_layer_key(guard.expected_head_layer_id),
+            hot_lease_key(workspace.workspace_id, guard.lease_id),
+            hot_layer_key(expected_layers[1].layer_id),
+        ];
+        let derived_keys = vec![derived_key.clone()];
+        let checks_from_view = |view: packed_writer_fences::NativeCommitView| {
+            let writer = view.writer;
+            let mut checks = guard_keys
+                .iter()
+                .cloned()
+                .zip(view.guard_values)
+                .map(|(key, expected)| KvCheck { key, expected })
+                .collect::<Vec<_>>();
+            checks.extend(view.checks);
+            checks.extend(
+                view.derived
+                    .into_iter()
+                    .map(|(key, expected)| KvCheck { key, expected }),
+            );
+            (checks, writer)
+        };
+        let has_check = |checks: &[KvCheck], key: &[u8], expected: Option<&[u8]>| {
+            checks
+                .iter()
+                .any(|check| check.key.as_slice() == key && check.expected.as_deref() == expected)
+        };
+        let control = store.backend.get(CONTROL_KEY).await.unwrap();
+        assert!(control.is_some());
+        let base_raw = Some(encode(&expected_layers[1]).unwrap());
+        let absence_keys = [
+            packed_current_key(workspace.workspace_id),
+            packed_claim_key(workspace.workspace_id),
+            packed_history_key(workspace.workspace_id, 1),
+            packed_writer_authority::packed_writer_key(workspace.workspace_id),
+        ];
+        let assert_native_packet = |checks: &[KvCheck]| {
+            for key in &absence_keys {
+                assert!(
+                    has_check(checks, key, None),
+                    "missing packed absence: {key:?}"
+                );
+            }
+            assert_eq!(
+                checks
+                    .iter()
+                    .filter(|check| absence_keys.contains(&check.key))
+                    .count(),
+                absence_keys.len()
+            );
+            assert!(has_check(checks, CONTROL_KEY, control.as_deref()));
+            assert!(has_check(checks, &guard_keys[3], base_raw.as_deref(),));
+            assert!(has_check(
+                checks,
+                &derived_key,
+                Some(derived_value.as_slice()),
+            ));
+        };
+
+        let view = store
+            .native_commit_view(workspace.workspace_id, &guard_keys, &derived_keys)
+            .await
+            .unwrap()
+            .expect("bounded Native commit view should be available");
+        assert_eq!(view.guard_values.len(), guard_keys.len());
+        assert!(view.now > 0);
+        assert_eq!(
+            view.derived.get(&derived_key),
+            Some(&Some(derived_value.clone()))
+        );
+        let (mut checks, _writer) = checks_from_view(view);
+        let target_key =
+            format!("native-test/{}/commit-target", workspace.workspace_id).into_bytes();
+        checks.push(KvCheck {
+            key: target_key.clone(),
+            expected: None,
+        });
+        assert_native_packet(&checks);
+
+        let writer_key = absence_keys[3].clone();
+        let race_value = b"writer-registered-after-snapshot".to_vec();
+        assert!(
+            backend_b
+                .compare_and_swap(
+                    &[],
+                    &[KvWrite::Put {
+                        key: writer_key.clone(),
+                        value: race_value.clone(),
+                    }],
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .backend
+                .compare_and_swap_before(
+                    &checks,
+                    &[KvWrite::Put {
+                        key: target_key.clone(),
+                        value: b"must-not-commit".to_vec(),
+                    }],
+                    lease.expires_at_ns,
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.backend.get(&target_key).await.unwrap(), None);
+        drop(_writer);
+        assert!(
+            store
+                .native_commit_view(workspace.workspace_id, &guard_keys, &derived_keys)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.backend.get(&derived_key).await.unwrap(),
+            Some(derived_value.clone())
+        );
+        assert!(
+            backend_b
+                .compare_and_swap(
+                    &[KvCheck {
+                        key: writer_key.clone(),
+                        expected: Some(race_value),
+                    }],
+                    &[KvWrite::Delete { key: writer_key }],
+                )
+                .await
+                .unwrap()
+        );
+
+        let view = store
+            .native_commit_view(workspace.workspace_id, &guard_keys, &derived_keys)
+            .await
+            .unwrap()
+            .expect("unchanged ordinary Native view should be available");
+        assert_eq!(view.guard_values.len(), guard_keys.len());
+        assert_eq!(
+            view.derived.get(&derived_key),
+            Some(&Some(derived_value.clone()))
+        );
+        let (mut checks, _writer) = checks_from_view(view);
+        checks.push(KvCheck {
+            key: target_key.clone(),
+            expected: None,
+        });
+        assert_native_packet(&checks);
+        assert!(
+            store
+                .backend
+                .compare_and_swap_before(
+                    &checks,
+                    &[KvWrite::Put {
+                        key: target_key.clone(),
+                        value: b"committed-under-unchanged-view".to_vec(),
+                    }],
+                    lease.expires_at_ns,
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.backend.get(&target_key).await.unwrap(),
+            Some(b"committed-under-unchanged-view".to_vec())
+        );
     }
 
     #[tokio::test]

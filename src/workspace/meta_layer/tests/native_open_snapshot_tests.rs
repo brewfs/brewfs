@@ -85,7 +85,7 @@ async fn native_open_uses_one_target_permission_snapshot_without_root_query() {
 async fn native_open_snapshot_rejects_intervening_chmod_then_refreshes_atime() {
     let f = fixture().await;
     let (stale_version, (mut stale_inode, access, _, _)) =
-        f.observer.retain_native_open_mutation(f.ino).await.unwrap();
+        f.observer.retain_inode_mutation(f.ino, None).await.unwrap();
     assert_eq!(stale_inode.mode & 0o777, 0o640);
     assert_eq!(access, Some(named_acl(0o640)));
     let requested_atime = stale_inode.atime_ns.checked_add(1_000_000_000).unwrap();
@@ -120,7 +120,7 @@ async fn native_open_snapshot_rejects_intervening_chmod_then_refreshes_atime() {
     assert_eq!(unchanged.attr.atime, committed.attr.atime);
 
     let (fresh_version, (mut fresh_inode, access, _, _)) =
-        f.observer.retain_native_open_mutation(f.ino).await.unwrap();
+        f.observer.retain_inode_mutation(f.ino, None).await.unwrap();
     assert_ne!(
         fresh_version[0].next_sequence,
         stale_version[0].next_sequence
@@ -197,4 +197,32 @@ async fn native_open_propagates_target_snapshot_non_busy_without_retry() {
     assert_eq!(after.attr.atime, before.attr.atime);
     assert_eq!(after.attr.mode, before.attr.mode);
     assert_eq!(after.access_acl, before.access_acl);
+}
+
+#[tokio::test]
+async fn native_setattr_retries_the_target_snapshot_and_persists_explicit_times() {
+    let f = fixture().await;
+    let previous = f.writer.inode_permissions(f.ino).await.unwrap().unwrap();
+    let before = f.observer.store().permission_snapshot_read_counts();
+    f.observer
+        .store()
+        .set_failpoint(StoreFailpoint::PermissionReadBusyOnce);
+    let request = SetAttrRequest {
+        size: Some(previous.attr.size),
+        mtime: Some(previous.attr.mtime + 1),
+        ctime: Some(previous.attr.ctime + 2),
+        ..Default::default()
+    };
+    f.observer
+        .set_attr(f.ino, &request, SetAttrFlags::empty())
+        .await
+        .unwrap();
+    let after = f.observer.store().permission_snapshot_read_counts();
+    assert_eq!((after.0 - before.0, after.1 - before.1), (2, 0));
+    let persisted = f.writer.inode_permissions(f.ino).await.unwrap().unwrap();
+    assert_eq!(Some(persisted.attr.mtime), request.mtime);
+    assert_eq!(Some(persisted.attr.ctime), request.ctime);
+    assert_eq!(persisted.attr.size, previous.attr.size);
+    assert_eq!(persisted.attr.mode, previous.attr.mode);
+    assert_eq!(persisted.access_acl, previous.access_acl);
 }

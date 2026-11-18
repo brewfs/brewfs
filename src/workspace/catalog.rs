@@ -259,6 +259,11 @@ pub struct PermissionSnapshot {
     pub dentries: Vec<DentryDelta>,
 }
 
+pub struct NativeLookupRows {
+    pub dentries: Vec<DentryDelta>,
+    pub target: Option<(i64, PermissionSnapshot)>,
+}
+
 /// Mode, ACL bytes and a new namespace entry share a single guarded commit.
 /// A changed read version returns Busy to the caller for a fresh resolve and
 /// policy calculation. It cannot transparently replay stale inode/ACL input.
@@ -802,6 +807,12 @@ pub trait WorkspaceStore: Send + Sync {
         &self,
         request: ExtentQuery,
     ) -> Result<Vec<DataExtentDelta>, WorkspaceError>;
+    async fn get_small_file_extents(
+        &self,
+        request: ExtentQuery,
+    ) -> Result<Vec<DataExtentDelta>, WorkspaceError> {
+        self.get_extent_deltas(request).await
+    }
     async fn get_xattr_deltas(
         &self,
         request: XattrQuery,
@@ -873,6 +884,20 @@ pub trait WorkspaceStore: Send + Sync {
     /// commit version and backend transactions provide rollback on failure.
     fn supports_versioned_permissions(&self) -> bool {
         false
+    }
+
+    /// A target inode and its permission rows can be read in one backend request.
+    fn single_request_permission_snapshot(&self) -> bool {
+        false
+    }
+
+    async fn native_lookup_rows(
+        &self,
+        _layers: [LayerId; 2],
+        _parent: i64,
+        _name: &[u8],
+    ) -> Result<Option<NativeLookupRows>, WorkspaceError> {
+        Ok(None)
     }
 
     fn supports_packed_permissions(&self) -> bool {

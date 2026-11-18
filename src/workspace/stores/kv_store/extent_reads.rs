@@ -41,6 +41,7 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
     pub(super) async fn read_extent_deltas_consistent(
         &self,
         request: ExtentQuery,
+        small_file: bool,
     ) -> Result<Vec<DataExtentDelta>, WorkspaceError> {
         if request.range_start > request.range_end {
             return Err(WorkspaceError::InvalidReadPlan(
@@ -65,6 +66,29 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
             .copied()
             .map(native_slice_deletion::layer_extent_generation_key)
             .collect::<Vec<_>>();
+        if small_file && keys.len() <= 2 {
+            let prefixes = request
+                .layer_ids
+                .iter()
+                .map(|&layer| extent_chunk_prefix(layer, request.ino, request.chunk_index))
+                .collect::<Vec<_>>();
+            if let Some(snapshot) = self.backend.small_extent_snapshot(&keys, &prefixes).await? {
+                if snapshot.len() != keys.len() {
+                    return Err(WorkspaceError::Fenced);
+                }
+                let mut result = Vec::new();
+                for (((generation, page), prefix), &layer) in
+                    snapshot.into_iter().zip(prefixes).zip(&request.layer_ids)
+                {
+                    native_slice_deletion::extent_generation(&generation)?;
+                    validate_delta_scan_page(&page, &prefix, None)?;
+                    let start = result.len();
+                    Self::collect_extent_page(&request, layer, page, &mut result)?;
+                    result[start..].sort_by_key(|row| std::cmp::Reverse(row.sequence));
+                }
+                return Ok(result);
+            }
+        }
         for _ in 0..MAX_EXTENT_READ_ATTEMPTS {
             let before = self.extent_read_generations(&keys).await?;
             // A merge can rewrite an old sequence and delete a later mask.
@@ -116,28 +140,38 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
                         "extent delta scan exceeds bounded metadata budget".into(),
                     ));
                 }
-                for entry in page {
-                    let row: DataExtentDelta = decode(&entry.value)?;
-                    row.validate()?;
-                    if row.layer_id != layer
-                        || row.ino != request.ino
-                        || row.chunk_index != request.chunk_index
-                        || entry.key != extent_key(&row)
-                    {
-                        return Err(WorkspaceError::CorruptMetadata(
-                            "extent key/record identity mismatch".into(),
-                        ));
-                    }
-                    let row_end = row.logical_offset + row.length;
-                    if row.logical_offset < request.range_end && row_end > request.range_start {
-                        found.push(row);
-                    }
-                }
+                Self::collect_extent_page(request, layer, page, &mut found)?;
                 after = next;
             }
             found.sort_by_key(|row| std::cmp::Reverse(row.sequence));
             rows.extend(found);
         }
         Ok(rows)
+    }
+
+    fn collect_extent_page(
+        request: &ExtentQuery,
+        layer: LayerId,
+        page: Vec<KvEntry>,
+        found: &mut Vec<DataExtentDelta>,
+    ) -> Result<(), WorkspaceError> {
+        for entry in page {
+            let row: DataExtentDelta = decode(&entry.value)?;
+            row.validate()?;
+            if row.layer_id != layer
+                || row.ino != request.ino
+                || row.chunk_index != request.chunk_index
+                || entry.key != extent_key(&row)
+            {
+                return Err(WorkspaceError::CorruptMetadata(
+                    "extent key/record identity mismatch".into(),
+                ));
+            }
+            let row_end = row.logical_offset + row.length;
+            if row.logical_offset < request.range_end && row_end > request.range_start {
+                found.push(row);
+            }
+        }
+        Ok(())
     }
 }

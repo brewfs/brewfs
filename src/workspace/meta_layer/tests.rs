@@ -33,6 +33,9 @@ mod packed_open_preparation_tests;
 #[path = "tests/native_open_snapshot_tests.rs"]
 mod native_open_snapshot_tests;
 
+#[path = "tests/native_redis_lookup_permission_tests.rs"]
+mod native_redis_lookup_permission_tests;
+
 #[path = "tests/native_mutation_retry_tests.rs"]
 mod native_mutation_retry_tests;
 
