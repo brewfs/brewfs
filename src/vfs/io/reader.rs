@@ -1450,6 +1450,7 @@ mod tests {
             .layer();
         let provider = Arc::new(StaticWorkspacePlan {
             plan: ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![
                     ReadPlanSegment::Zero {
                         logical_offset: 0,

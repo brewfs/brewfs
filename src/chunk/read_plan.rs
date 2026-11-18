@@ -40,10 +40,19 @@ impl ReadPlanSegment {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct ResolvedReadPlan {
     pub segments: Vec<ReadPlanSegment>,
+    pub(crate) parent_cache: Option<Arc<crate::workspace::parent_read_cache::ParentReadCache>>,
 }
+
+impl PartialEq for ResolvedReadPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.segments == other.segments
+    }
+}
+
+impl Eq for ResolvedReadPlan {}
 
 impl ResolvedReadPlan {
     fn validate(&self, requested_offset: u64, requested_len: u64) -> Result<(), ReadPlanError> {
@@ -897,7 +906,15 @@ pub async fn warm_resolved<B: BlockStore + Sync>(
             let key = (*slice_id, index);
             let len = usize::try_from(block.len)
                 .map_err(|_| ReadPlanError::Invalid("block length exceeds usize".into()))?;
-            futures.push(async move { store.warm_range(key, block.offset, len).await });
+            futures.push(async move {
+                if let Some(cache) = &plan.parent_cache {
+                    cache
+                        .read(store, key, block.offset, &mut vec![0; len])
+                        .await
+                } else {
+                    store.warm_range(key, block.offset, len).await
+                }
+            });
         }
     }
     while let Some(result) = futures.next().await {
@@ -966,9 +983,12 @@ pub async fn execute_into<B: BlockStore + Sync>(
             let block_offset = block.offset;
             futures.push(async move {
                 // SAFETY: block spans and plan segments were validated as disjoint.
-                store
-                    .read_range(key, block_offset, unsafe { send_buf.as_mut_slice() })
-                    .await
+                let output = unsafe { send_buf.as_mut_slice() };
+                if let Some(cache) = &plan.parent_cache {
+                    cache.read(store, key, block_offset, output).await
+                } else {
+                    store.read_range(key, block_offset, output).await
+                }
             });
         }
         if consumed != output_len {
@@ -1051,6 +1071,7 @@ mod tests {
         let mut store = TestStore::default();
         store.blocks.insert((7, 0), b"abcdefgh".to_vec());
         let plan = ResolvedReadPlan {
+            parent_cache: None,
             segments: vec![
                 ReadPlanSegment::Zero {
                     logical_offset: 2,
@@ -1090,6 +1111,7 @@ mod tests {
         let store = TestStore::default();
         let cases = [
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![
                     ReadPlanSegment::Zero {
                         logical_offset: 0,
@@ -1102,6 +1124,7 @@ mod tests {
                 ],
             },
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![ReadPlanSegment::Data {
                     logical_offset: 3,
                     length: 2,

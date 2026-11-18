@@ -9,7 +9,7 @@ use std::time::Duration;
 fn io_meta_error(errno: Option<i32>) -> MetaError {
     let error = match errno {
         Some(errno) => std::io::Error::from_raw_os_error(errno),
-        None => std::io::Error::new(std::io::ErrorKind::Other, "no OS error"),
+        None => std::io::Error::other("no OS error"),
     };
     MetaError::Io(error)
 }

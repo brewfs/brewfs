@@ -20,6 +20,7 @@ pub mod metrics;
 pub mod model;
 pub mod packed_reader_lifecycle;
 pub mod packed_shutdown;
+pub mod parent_read_cache;
 #[cfg(test)]
 pub(crate) mod test_base_fixture;
 pub use stores::kv_store::packed_admin;

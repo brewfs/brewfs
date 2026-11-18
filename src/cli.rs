@@ -1899,6 +1899,41 @@ where
 }
 
 #[cfg(feature = "workspace")]
+fn native_parent_cache_namespace(
+    args: &MountConfig,
+    volume: uuid::Uuid,
+    parent: &workspace::model::BaseRevision,
+    layout: ChunkLayout,
+) -> anyhow::Result<String> {
+    let backend = match args.data_backend {
+        DataBackendKind::LocalFs => serde_json::json!(["local", args.data_dir.canonicalize()?]),
+        DataBackendKind::S3 => {
+            let endpoint = args
+                .s3_endpoint
+                .as_deref()
+                .context("parent read cache requires an explicit S3 endpoint")?;
+            let endpoint = url::Url::parse(endpoint)?;
+            anyhow::ensure!(
+                endpoint.username().is_empty()
+                    && endpoint.password().is_none()
+                    && endpoint.query().is_none()
+                    && endpoint.fragment().is_none(),
+                "parent read cache requires an S3 endpoint without credentials or query parameters"
+            );
+            serde_json::json!(["s3", endpoint.as_str(), args.s3_region, args.s3_bucket])
+        }
+    };
+    Ok(serde_json::to_string(&(
+        volume,
+        &args.workspace_namespace,
+        parent,
+        backend,
+        layout.block_size,
+        layout.chunk_size,
+    ))?)
+}
+
+#[cfg(feature = "workspace")]
 async fn mount_workspace_with_catalog<S, W>(
     layout: ChunkLayout,
     store: S,
@@ -2012,6 +2047,19 @@ where
                 holder_generation: view.holder_generation,
             })
             .await?;
+        if let Some(socket) = std::env::var_os("BREWFS_PARENT_READ_CACHE_SOCKET") {
+            anyhow::ensure!(
+                binding.is_none() && workspace_record.upper_bucket.is_none(),
+                "parent read cache requires a shared-bucket Native workspace"
+            );
+            let base = workspace_record.fork_base.as_ref()
+                .context("parent read cache requires a forked workspace")?;
+            let namespace = native_parent_cache_namespace(args, header.volume_id, base, layout)?;
+            let cache = workspace::parent_read_cache::ParentReadCache::connect(
+                std::path::Path::new(&socket), namespace,
+            ).await?;
+            meta_layer = meta_layer.with_parent_read_cache(base.layer_id, base.sealed_version, cache);
+        }
         if let Some(binding) = binding {
             if !workspace_store.supports_packed_workspace_mount() {
                 anyhow::bail!("packed workspace binding requires complete catalog permission/ID/lifecycle capabilities");

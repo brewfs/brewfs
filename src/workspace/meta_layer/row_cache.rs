@@ -84,11 +84,9 @@ impl RowBudget {
         false
     }
 
-    // Keep compatibility with toolchains predating AtomicU64::try_update.
-    #[allow(deprecated)]
     fn admit(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|next| *next <= self.limit)
             })
             .ok()?;

@@ -128,12 +128,14 @@ async fn fixture() -> (
     .await
     .unwrap();
 
-    let mut cache = CacheConfig::default();
-    cache.prefetch_enabled = true;
-    cache.prefetch_initial_bytes = 8;
-    cache.prefetch_max_bytes = 16;
-    cache.prefetch_concurrency = 1;
-    cache.memory_budget_bytes = 0;
+    let cache = CacheConfig {
+        prefetch_enabled: true,
+        prefetch_initial_bytes: 8,
+        prefetch_max_bytes: 16,
+        prefetch_concurrency: 1,
+        memory_budget_bytes: 0,
+        ..CacheConfig::default()
+    };
     let store = Arc::new(PrefetchBlockStore::default());
     for (index, start) in [0usize, 8, 16].into_iter().enumerate() {
         store

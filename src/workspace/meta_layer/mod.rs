@@ -67,6 +67,7 @@ use row_cache::{RowCacheCounters, RowCacheStatsExtension};
 #[derive(Debug)]
 struct WorkspaceStatsExtension {
     rows: RowCacheStatsExtension,
+    parent: Option<Arc<super::parent_read_cache::ParentReadCache>>,
     packed: Option<Arc<dyn crate::vfs::stats::FsStatsExtension>>,
 }
 
@@ -78,7 +79,7 @@ impl FsStatsExtension for WorkspaceStatsExtension {
     }
 
     fn render_max_bytes(&self) -> usize {
-        self.rows.render_max_bytes().saturating_add(
+        (self.rows.render_max_bytes() + if self.parent.is_some() { 256 } else { 0 }).saturating_add(
             self.packed
                 .as_ref()
                 .map_or(0, |packed| packed.render_max_bytes()),
@@ -87,6 +88,9 @@ impl FsStatsExtension for WorkspaceStatsExtension {
 
     fn render_into(&self, output: &mut dyn std::fmt::Write) {
         self.rows.render_into(output);
+        if let Some(parent) = &self.parent {
+            parent.render_into(output);
+        }
         if let Some(packed) = &self.packed {
             packed.render_into(output);
         }
@@ -116,6 +120,7 @@ pub struct WorkspaceMetaLayer<W> {
     chunk_size: u64,
     open_counts: DashMap<i64, u64>,
     resolver_cache: WorkspaceResolverCache,
+    parent_cache: Option<(LayerId, u64, Arc<super::parent_read_cache::ParentReadCache>)>,
     upper_rows: Option<Arc<row_cache::UpperRowCache>>,
     /// Path/alias results; invalidated only by namespace-changing commits.
     namespace_rows: Option<row_cache::UpperRowCache>,
@@ -305,6 +310,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             chunk_size: DEFAULT_CHUNK_SIZE,
             open_counts: DashMap::new(),
             resolver_cache: WorkspaceResolverCache::default(),
+            parent_cache: None,
             upper_rows: None,
             namespace_rows: None,
             namespace_epoch: Arc::new(namespace_epoch::NamespaceEpoch::default()),
@@ -328,6 +334,16 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         let mut layer = Self::new(store, view);
         layer.chunk_size = chunk_size;
         layer
+    }
+
+    pub(crate) fn with_parent_read_cache(
+        mut self,
+        id: LayerId,
+        version: u64,
+        cache: super::parent_read_cache::ParentReadCache,
+    ) -> Self {
+        self.parent_cache = Some((id, version, Arc::new(cache)));
+        self
     }
 
     /// Serve read-only upper-row lookups from a bounded cache. Only valid
@@ -411,6 +427,10 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
     /// only one extension, so separate registrations would silently lose one.
     pub fn install_workspace_stats(&self, stats: &crate::vfs::stats::FsStats) -> bool {
         stats.set_extension(Arc::new(WorkspaceStatsExtension {
+            parent: self
+                .parent_cache
+                .as_ref()
+                .map(|(_, _, cache)| cache.clone()),
             rows: RowCacheStatsExtension {
                 counters: self.row_cache_counters.clone(),
             },
@@ -4342,7 +4362,20 @@ impl<W: WorkspaceStore + 'static> WorkspaceReadPlanProvider for WorkspaceMetaLay
                 },
             })
             .collect();
-        let plan = ResolvedReadPlan { segments };
+        let parent_cache = self.parent_cache.as_ref().and_then(|(id, version, cache)| {
+            let [head, base] = chain.as_slice() else {
+                return None;
+            };
+            (head.layer_id == view.head_layer_id
+                && base.layer_id == *id
+                && base.sealed_version == Some(*version)
+                && rows.iter().all(|row| row.layer_id == *id))
+            .then(|| cache.clone())
+        });
+        let plan = ResolvedReadPlan {
+            segments,
+            parent_cache,
+        };
         self.metrics
             .add_extent_plan_segments(plan.segments.len() as u64);
         let requested = if reuse_chunk_plan {

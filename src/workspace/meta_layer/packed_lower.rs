@@ -819,6 +819,7 @@ impl<S: BlockStore + Send + Sync + 'static> UnifiedReadSourceFetcher for NativeU
                 slice_offset,
             } => {
                 let plan = ResolvedReadPlan {
+                    parent_cache: None,
                     segments: vec![ReadPlanSegment::Data {
                         logical_offset: 0,
                         length: output.len() as u64,

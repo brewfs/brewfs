@@ -11,10 +11,7 @@ fn packed_read_retry_fuse_errno_preserves_busy_and_stale() {
 
 #[test]
 fn packed_read_retry_fuse_errno_without_raw_os_error_uses_eio() {
-    let error = MetaError::Io(std::io::Error::new(
-        std::io::ErrorKind::Other,
-        "error has no raw OS code",
-    ));
+    let error = MetaError::Io(std::io::Error::other("error has no raw OS code"));
 
     assert_eq!(Errno::from(error), Errno::from(libc::EIO));
 }

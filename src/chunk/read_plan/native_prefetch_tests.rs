@@ -68,6 +68,7 @@ fn layout() -> ChunkLayout {
 async fn warm_resolved_skips_holes_and_maps_slice_offsets_to_block_ranges() {
     let store = RecordingStore::default();
     let plan = ResolvedReadPlan {
+        parent_cache: None,
         segments: vec![
             ReadPlanSegment::Zero {
                 logical_offset: 10,
@@ -120,6 +121,7 @@ async fn warm_resolved_rejects_invalid_ranges_before_store_io() {
             0,
             16,
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![
                     ReadPlanSegment::Data {
                         logical_offset: 0,
@@ -138,6 +140,7 @@ async fn warm_resolved_rejects_invalid_ranges_before_store_io() {
             0,
             8,
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![ReadPlanSegment::Data {
                     logical_offset: 7,
                     length: 2,
@@ -151,6 +154,7 @@ async fn warm_resolved_rejects_invalid_ranges_before_store_io() {
             0,
             u64::MAX,
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![ReadPlanSegment::Data {
                     logical_offset: u64::MAX - 1,
                     length: 2,
@@ -163,6 +167,7 @@ async fn warm_resolved_rejects_invalid_ranges_before_store_io() {
             0,
             8,
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![ReadPlanSegment::Data {
                     logical_offset: 0,
                     length: 8,
@@ -175,6 +180,7 @@ async fn warm_resolved_rejects_invalid_ranges_before_store_io() {
             0,
             1,
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![ReadPlanSegment::Data {
                     logical_offset: 0,
                     length: 1,
@@ -201,6 +207,7 @@ async fn warm_resolved_propagates_backend_errors() {
     let store = RecordingStore::default();
     store.fail_warm.store(true, Ordering::SeqCst);
     let plan = ResolvedReadPlan {
+        parent_cache: None,
         segments: vec![ReadPlanSegment::Data {
             logical_offset: 0,
             length: 1,

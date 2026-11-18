@@ -111,7 +111,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceStore for BindingWithoutPins<W> {
         self.layer_chain_reads.fetch_add(1, Ordering::SeqCst);
         if self
             .busy_layer_chain_reads
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
@@ -211,7 +211,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceStore for BindingWithoutPins<W> {
             .fetch_add(1, Ordering::SeqCst);
         if self
             .busy_permission_snapshot_reads
-            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
+            .try_update(Ordering::SeqCst, Ordering::SeqCst, |remaining| {
                 remaining.checked_sub(1)
             })
             .is_ok()
