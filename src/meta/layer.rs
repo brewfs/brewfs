@@ -583,6 +583,12 @@ pub trait MetaLayer: Send + Sync {
         new_size: u64,
     ) -> Result<(), MetaError>;
 
+    /// Returns `true` when every committed `write` unconditionally updates both
+    /// `mtime` and `ctime`, even when the write does not extend file size.
+    fn write_updates_mtime_ctime(&self) -> bool {
+        false
+    }
+
     // ---------- Metadata + ID utilities ----------
     async fn get_deleted_files(&self) -> Result<Vec<i64>, MetaError>;
 

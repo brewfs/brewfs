@@ -298,6 +298,8 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         let namespace_write = written
             .directory_entries
             .then(|| self.namespace_epoch.begin_write());
+        let expected_head_id = request.expected_layers[0].layer_id;
+        let expected_next_seq = request.expected_layers[0].next_sequence;
         self.invalidate_rows_written(&written);
         let result = if let Some(lower) = self.packed_lower() {
             self.store
@@ -307,8 +309,24 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             self.store.apply_versioned_mutation(request).await
         };
         self.invalidate_rows_written(&written);
-        if matches!(&result, Ok(_) | Err(WorkspaceError::Busy)) {
-            cache_commit.resolved();
+        match &result {
+            Ok(mutation) => {
+                let committed_next_seq = mutation
+                    .last_sequence
+                    .map_or(expected_next_seq, |last| last.saturating_add(1));
+                self.local_head_progress.lock().unwrap().record_commit(
+                    expected_head_id,
+                    expected_next_seq,
+                    committed_next_seq,
+                );
+                cache_commit.resolved();
+            }
+            Err(WorkspaceError::Busy) => {
+                cache_commit.resolved();
+            }
+            Err(_) => {
+                self.local_head_progress.lock().unwrap().clear();
+            }
         }
         if let Some(namespace_write) = namespace_write {
             match &result {

@@ -116,6 +116,7 @@ pub struct WorkspaceMetaLayer<W> {
     view: Arc<RwLock<ViewContext>>,
     layer_pair: RwLock<Option<(LayerId, u64, Vec<LayerRecord>)>>,
     kernel_cache: Mutex<kernel_cache::KernelCache>,
+    local_head_progress: std::sync::Mutex<kernel_cache::LocalHeadProgress>,
     root_ino: AtomicI64,
     chunk_size: u64,
     open_counts: DashMap<i64, u64>,
@@ -312,6 +313,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             view: Arc::new(RwLock::new(view)),
             layer_pair: RwLock::new(None),
             kernel_cache: Mutex::new(kernel_cache::KernelCache::default()),
+            local_head_progress: std::sync::Mutex::new(kernel_cache::LocalHeadProgress::default()),
             root_ino: AtomicI64::new(1),
             chunk_size: DEFAULT_CHUNK_SIZE,
             open_counts: DashMap::new(),
@@ -859,11 +861,13 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         );
         let old_workspace = self.view.read().await.workspace_id;
         self.resolver_cache.invalidate_workspace(old_workspace);
+        self.local_head_progress.lock().unwrap().clear();
         self.invalidate_upper_rows();
         self.directory_hints.invalidate_all();
         *self.view.write().await = view;
         *self.layer_pair.write().await = None;
         // Discard any row read/refilled across the awaited replacement.
+        self.local_head_progress.lock().unwrap().clear();
         self.invalidate_upper_rows();
         cache_commit.resolved();
         namespace_write.committed();
@@ -3740,6 +3744,10 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
             // finish it before checking our result and handing off leadership.
             self.commit_next_write_batch(guard).await;
         }
+    }
+
+    fn write_updates_mtime_ctime(&self) -> bool {
+        true
     }
 
     async fn get_deleted_files(&self) -> Result<Vec<i64>, MetaError> {

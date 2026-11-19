@@ -227,6 +227,14 @@ where
         true
     }
 
+    fn mark_write_dirty_extending_size(&self, fh: u64) -> bool {
+        let Some(handle) = self.handles.get(&fh) else {
+            return false;
+        };
+        handle.mark_write_dirty_extending_size();
+        true
+    }
+
     fn take_write_dirty_for_inode(&self, ino: i64) -> WriteDirtyState {
         let mut state = WriteDirtyState::clean();
         for fh in self.handles_for(ino) {
@@ -2524,7 +2532,34 @@ where
         Ok(())
     }
 
-    fn flush_needs_mtime_ctime_update(dirty_state: WriteDirtyState, flushed_pending: bool) -> bool {
+    fn refresh_cached_handle_mtime_ctime(&self, ino: i64) {
+        let Ok(now) = Self::current_timestamp_nanos() else {
+            return;
+        };
+        let local_size = self.inode_size_cached(ino);
+        if let Some(size) = local_size
+            && let Some(inode) = self.state.inodes.get(&ino)
+        {
+            inode.extend_committed_size(size);
+        }
+        if let Some(mut cached_attr) = self.state.handles.attr_for_inode(ino) {
+            if let Some(size) = local_size {
+                cached_attr.size = cached_attr.size.max(size);
+            }
+            cached_attr.mtime = cached_attr.mtime.max(now);
+            cached_attr.ctime = cached_attr.ctime.max(now);
+            self.state.handles.update_attr_for_inode(ino, &cached_attr);
+        }
+    }
+
+    fn flush_needs_mtime_ctime_update(
+        dirty_state: WriteDirtyState,
+        flushed_pending: bool,
+        write_updates_mtime_ctime: bool,
+    ) -> bool {
+        if write_updates_mtime_ctime && flushed_pending {
+            return false;
+        }
         if !dirty_state.dirty {
             return flushed_pending;
         }
@@ -5761,7 +5796,7 @@ where
                 );
                 if written > 0 {
                     let new_end = offset + written as u64;
-                    if new_end > visible_size {
+                    if new_end > visible_size || self.meta_layer().write_updates_mtime_ctime() {
                         handle.mark_write_dirty_extending_size();
                     } else {
                         handle.mark_write_dirty();
@@ -5969,8 +6004,21 @@ where
         data: &[u8],
         creation_unique: u64,
     ) -> Result<usize, VfsError> {
+        self.write_cached_ino_for_handle(ino, 0, offset, data, creation_unique)
+            .await
+    }
+
+    pub(crate) async fn write_cached_ino_for_handle(
+        &self,
+        ino: i64,
+        fh: u64,
+        offset: u64,
+        data: &[u8],
+        creation_unique: u64,
+    ) -> Result<usize, VfsError> {
         #[cfg(test)]
-        write_diagnostic("vfs-cache-entry", ino, 0, offset, data.len());
+        write_diagnostic("vfs-cache-entry", ino, fh, offset, data.len());
+        let handle_fh = (fh != 0).then_some(fh);
         #[cfg(feature = "workspace")]
         if self.packed_mutation_needs_driver() {
             let driver = self.packed_mutation_admit(&[std::mem::size_of_val(data)])?;
@@ -5978,12 +6026,18 @@ where
             let vfs = self.clone();
             return driver
                 .run(async move {
-                    vfs.packed_owned_write_cached_ino(ino, offset, &data, creation_unique)
-                        .await
+                    vfs.packed_owned_write_cached_ino(
+                        ino,
+                        handle_fh,
+                        offset,
+                        &data,
+                        creation_unique,
+                    )
+                    .await
                 })
                 .await?;
         }
-        self.packed_owned_write_cached_ino(ino, offset, data, creation_unique)
+        self.packed_owned_write_cached_ino(ino, handle_fh, offset, data, creation_unique)
             .await
     }
 
@@ -5991,12 +6045,19 @@ where
     async fn packed_owned_write_cached_ino(
         &self,
         ino: i64,
+        fh: Option<u64>,
         offset: u64,
         data: &[u8],
         creation_unique: u64,
     ) -> Result<usize, VfsError> {
         #[cfg(test)]
-        write_diagnostic("vfs-cache-owned-entry", ino, 0, offset, data.len());
+        write_diagnostic(
+            "vfs-cache-owned-entry",
+            ino,
+            fh.unwrap_or(0),
+            offset,
+            data.len(),
+        );
         if data.is_empty() {
             return Ok(0);
         }
@@ -6022,6 +6083,11 @@ where
                 .reader
                 .invalidate(ino as u64, offset, written)
                 .await;
+            if let Some(fh) = fh
+                && written > 0
+            {
+                self.state.handles.mark_write_dirty(fh);
+            }
             return Ok(written);
         }
 
@@ -6039,10 +6105,19 @@ where
             #[cfg(test)]
             write_diagnostic("vfs-cache-append-lock-after", ino, 0, offset, data.len());
             let inode = self.ensure_inode_registered(ino).await?;
+            let prev_size = inode.file_size();
             if self
-                .try_sparse_zero_extend(ino, offset, data, inode.file_size())
+                .try_sparse_zero_extend(ino, offset, data, prev_size)
                 .await?
             {
+                if let Some(fh) = fh {
+                    let new_end = offset.saturating_add(data.len() as u64);
+                    if new_end > prev_size {
+                        self.state.handles.mark_write_dirty_extending_size(fh);
+                    } else {
+                        self.state.handles.mark_write_dirty(fh);
+                    }
+                }
                 return Ok(data.len());
             }
             let writer = self.state.writer.ensure_file(inode.clone());
@@ -6066,20 +6141,39 @@ where
             let new_end = offset
                 .checked_add(written as u64)
                 .ok_or(VfsError::FileTooLarge)?;
-            if new_end > inode.file_size() {
+            if new_end > prev_size {
                 self.extend_local_file_size(ino, new_end);
+            }
+            if let Some(fh) = fh
+                && written > 0
+            {
+                if self.meta_layer().write_updates_mtime_ctime() {
+                    self.state.handles.mark_write_dirty_extending_size(fh);
+                } else {
+                    self.state.handles.mark_write_dirty(fh);
+                }
             }
             return Ok(written);
         }
 
         let inode = self.ensure_inode_registered(ino).await?;
+        let prev_size = inode.file_size();
         if data.len() <= SPARSE_ZERO_MAX_SCAN_BYTES {
             let mutation_lock = self.state.append_lock(ino);
             let _mutation_guard = mutation_lock.lock_owned().await;
+            let locked_prev_size = inode.file_size();
             if self
-                .try_sparse_zero_extend(ino, offset, data, inode.file_size())
+                .try_sparse_zero_extend(ino, offset, data, locked_prev_size)
                 .await?
             {
+                if let Some(fh) = fh {
+                    let new_end = offset.saturating_add(data.len() as u64);
+                    if new_end > locked_prev_size {
+                        self.state.handles.mark_write_dirty_extending_size(fh);
+                    } else {
+                        self.state.handles.mark_write_dirty(fh);
+                    }
+                }
                 return Ok(data.len());
             }
         }
@@ -6096,8 +6190,17 @@ where
             .invalidate(ino as u64, offset, written)
             .await;
         let new_end = offset + written as u64;
-        if new_end > inode.file_size() {
+        if new_end > prev_size {
             self.extend_local_file_size(ino, new_end);
+        }
+        if let Some(fh) = fh
+            && written > 0
+        {
+            if self.meta_layer().write_updates_mtime_ctime() {
+                self.state.handles.mark_write_dirty_extending_size(fh);
+            } else {
+                self.state.handles.mark_write_dirty(fh);
+            }
         }
 
         Ok(written)
@@ -6684,8 +6787,15 @@ where
                 } else {
                     false
                 };
-                if Self::flush_needs_mtime_ctime_update(dirty_state, flushed_pending) {
+                let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+                if Self::flush_needs_mtime_ctime_update(
+                    dirty_state,
+                    flushed_pending,
+                    write_updates_mtime_ctime,
+                ) {
                     self.update_mtime_ctime(handle.ino).await?;
+                } else if flushed_pending && write_updates_mtime_ctime {
+                    self.refresh_cached_handle_mtime_ctime(handle.ino);
                 }
                 Ok(())
             })
@@ -6818,17 +6928,24 @@ where
                 }
             };
 
-        if Self::flush_needs_mtime_ctime_update(dirty_state, flushed_pending)
-            && let Err(err) = Box::pin(self.update_mtime_ctime(handle.ino)).await
-        {
-            tracing::warn!(
-                fh,
-                ino = handle.ino,
-                error = %err,
-                "vfs.flush_dirty_snapshot_timestamp_failed"
-            );
-            handle.mark_write_dirty();
-            return Err(err);
+        let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+        if Self::flush_needs_mtime_ctime_update(
+            dirty_state,
+            flushed_pending,
+            write_updates_mtime_ctime,
+        ) {
+            if let Err(err) = Box::pin(self.update_mtime_ctime(handle.ino)).await {
+                tracing::warn!(
+                    fh,
+                    ino = handle.ino,
+                    error = %err,
+                    "vfs.flush_dirty_snapshot_timestamp_failed"
+                );
+                handle.mark_write_dirty();
+                return Err(err);
+            }
+        } else if flushed_pending && write_updates_mtime_ctime {
+            self.refresh_cached_handle_mtime_ctime(handle.ino);
         }
         Ok(())
     }
@@ -6894,13 +7011,20 @@ where
         };
         tracing::trace!(fh, ino = handle.ino, "vfs.flush_handle_done");
 
-        if Self::flush_needs_mtime_ctime_update(dirty_state, flushed_pending)
-            && let Err(err) = self.update_mtime_ctime(handle.ino).await
-        {
-            if dirty_state.dirty {
-                handle.mark_write_dirty();
+        let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+        if Self::flush_needs_mtime_ctime_update(
+            dirty_state,
+            flushed_pending,
+            write_updates_mtime_ctime,
+        ) {
+            if let Err(err) = self.update_mtime_ctime(handle.ino).await {
+                if dirty_state.dirty {
+                    handle.mark_write_dirty();
+                }
+                return Err(err);
             }
-            return Err(err);
+        } else if flushed_pending && write_updates_mtime_ctime {
+            self.refresh_cached_handle_mtime_ctime(handle.ino);
         }
         self.meta_layer()
             .flush_metadata()
@@ -6980,13 +7104,20 @@ where
                 return Err(VfsError::from(error));
             }
         };
-        if Self::flush_needs_mtime_ctime_update(dirty_state, flushed_pending)
-            && let Err(error) = self.update_mtime_ctime(ino as i64).await
-        {
-            if dirty_state.dirty {
-                self.state.handles.mark_write_dirty_for_inode(ino as i64);
+        let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+        if Self::flush_needs_mtime_ctime_update(
+            dirty_state,
+            flushed_pending,
+            write_updates_mtime_ctime,
+        ) {
+            if let Err(error) = self.update_mtime_ctime(ino as i64).await {
+                if dirty_state.dirty {
+                    self.state.handles.mark_write_dirty_for_inode(ino as i64);
+                }
+                return Err(error);
             }
-            return Err(error);
+        } else if flushed_pending && write_updates_mtime_ctime {
+            self.refresh_cached_handle_mtime_ctime(ino as i64);
         }
         self.meta_layer()
             .flush_metadata()
@@ -7076,19 +7207,26 @@ where
         };
         tracing::trace!(fh, ino = handle.ino, "vfs.flush_handle_done");
 
-        if Self::flush_needs_mtime_ctime_update(dirty_state, flushed_pending)
-            && let Err(err) = self.update_mtime_ctime(handle.ino).await
-        {
-            tracing::warn!(
-                fh,
-                ino = handle.ino,
-                error = %err,
-                "vfs.fsync_snapshot_timestamp_failed"
-            );
-            if dirty_state.dirty {
-                handle.mark_write_dirty();
+        let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+        if Self::flush_needs_mtime_ctime_update(
+            dirty_state,
+            flushed_pending,
+            write_updates_mtime_ctime,
+        ) {
+            if let Err(err) = self.update_mtime_ctime(handle.ino).await {
+                tracing::warn!(
+                    fh,
+                    ino = handle.ino,
+                    error = %err,
+                    "vfs.fsync_snapshot_timestamp_failed"
+                );
+                if dirty_state.dirty {
+                    handle.mark_write_dirty();
+                }
+                return Err(err);
             }
-            return Err(err);
+        } else if flushed_pending && write_updates_mtime_ctime {
+            self.refresh_cached_handle_mtime_ctime(handle.ino);
         }
 
         self.meta_layer()

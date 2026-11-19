@@ -1016,16 +1016,13 @@ where
                 "fuse.write -> write_ino (cache)"
             );
             let written = self
-                .write_cached_ino(ino as i64, offset, data, req.unique)
+                .write_cached_ino_for_handle(ino as i64, fh, offset, data, req.unique)
                 .await
                 .map_err(Into::<Errno>::into)
                 .inspect_err(|_error| {
                     #[cfg(test)]
                     diagnostic("fuse-cache-error", Some(*_error));
                 })?;
-            if fh != 0 && written > 0 {
-                self.mark_handle_write_dirty(fh);
-            }
             written as u32
         } else if fh != 0 {
             #[cfg(test)]
