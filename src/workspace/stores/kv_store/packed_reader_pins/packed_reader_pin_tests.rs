@@ -47,6 +47,7 @@ struct PinMemoryBackend {
     view_reads: Arc<AtomicI64>,
     /// All bounded reads, used to prove a bound immutable memo hit is local.
     bounded_reads: Arc<AtomicI64>,
+    transient_busy_cas: Arc<AtomicI64>,
 }
 impl Default for PinMemoryBackend {
     fn default() -> Self {
@@ -69,6 +70,7 @@ impl Default for PinMemoryBackend {
             point_reads: Default::default(),
             view_reads: Default::default(),
             bounded_reads: Default::default(),
+            transient_busy_cas: Default::default(),
         }
     }
 }
@@ -97,6 +99,15 @@ impl PinMemoryBackend {
             if let Some((entered, resume)) = barrier {
                 entered.notify_waiters();
                 resume.notified().await;
+            }
+            if self
+                .transient_busy_cas
+                .try_update(Ordering::SeqCst, Ordering::SeqCst, |n| {
+                    (n > 0).then_some(n - 1)
+                })
+                .is_ok()
+            {
+                return Err(WorkspaceError::Busy);
             }
         }
         let mut rows = self.rows.lock().await;
@@ -1046,6 +1057,53 @@ async fn packed_reader_lifecycle_heartbeat_renews_an_old_binding_after_publicati
     session.validate().await.unwrap();
     assert_ne!(session.binding().manifest, current.binding.manifest);
     session.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn packed_reader_lifecycle_heartbeat_retries_transient_busy_without_fencing() {
+    use crate::workspace::packed_reader_lifecycle::PackedReaderLeaseOptions;
+    let backend = PinMemoryBackend::default();
+    let store = Arc::new(memory_store(backend.clone()));
+    let acquire = setup(&store).await;
+    let session = store
+        .clone()
+        .open_packed_reader_session(
+            acquire.guard,
+            SnapshotMountBudget::defaults(),
+            PackedReaderLeaseOptions {
+                ttl_ns: 30_000_000,
+                gc_grace_ns: 10_000_000,
+                ..Default::default()
+            },
+        )
+        .await
+        .unwrap();
+    backend.transient_busy_cas.store(3, Ordering::SeqCst);
+    tokio::time::timeout(Duration::from_secs(2), async {
+        loop {
+            let slots = store.list_packed_reader_pin_slots().await.unwrap();
+            if slots[0].revision > 1 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(backend.transient_busy_cas.load(Ordering::SeqCst), 0);
+    let owner = session.retain_request().unwrap();
+    session.validate().await.unwrap();
+    drop(owner);
+    backend.transient_busy_cas.store(2, Ordering::SeqCst);
+    session.shutdown().await.unwrap();
+    assert!(
+        store
+            .packed_reader_pin_roots()
+            .await
+            .unwrap()
+            .bindings
+            .is_empty()
+    );
 }
 
 #[tokio::test]

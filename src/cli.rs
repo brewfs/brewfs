@@ -2129,7 +2129,15 @@ where
             Err(std::env::VarError::NotPresent) => true,
             _ => anyhow::bail!("BREWFS_WORKSPACE_EMPTY_QUERY_CACHE must be 0 or 1"),
         };
-        meta_layer = meta_layer.with_empty_query_cache(empty_query_cache);
+        let untouched_upper_fast_path = match std::env::var("BREWFS_WORKSPACE_UNTOUCHED_UPPER_FAST_PATH") {
+            Ok(value) if value == "0" => false,
+            Ok(value) if value == "1" => true,
+            Err(std::env::VarError::NotPresent) => true,
+            _ => anyhow::bail!("BREWFS_WORKSPACE_UNTOUCHED_UPPER_FAST_PATH must be 0 or 1"),
+        };
+        meta_layer = meta_layer
+            .with_empty_query_cache(empty_query_cache)
+            .with_untouched_upper_fast_path(untouched_upper_fast_path);
         let meta_layer = Arc::new(meta_layer);
         let packed = meta_layer.packed_reader_session().is_some();
         if packed {
@@ -2165,7 +2173,7 @@ where
             });
         let fs = VFS::from_workspace_components(vfs_config, block_store, meta_layer.clone())?
             .with_fuse_keep_cache(args.fuse_keep_cache.or_else(|| workspace_keep_cache.then_some(true)))
-            .with_fuse_posix_acl((!packed).then_some(workspace_posix_acl));
+            .with_fuse_posix_acl(Some(workspace_posix_acl));
         fs.set_fuse_cache_ttl(Duration::from_millis(args.fuse_cache_ttl_ms));
         let stats_installed = meta_layer.install_workspace_stats(fs.stats());
         if cfg!(any(test, feature = "observability")) && !stats_installed {

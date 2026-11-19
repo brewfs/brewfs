@@ -350,6 +350,7 @@ impl<B: WorkspaceKvBackend> KvPackedReaderSession<B> {
         let recovery_owner = session._recovery.clone();
         let cache_budget = session.budget.clone();
         let period = Duration::from_nanos(ttl_ns / 3);
+        let retry_base = Duration::from_nanos((ttl_ns / 60).clamp(100_000, 50_000_000));
         let task = tokio::spawn(async move {
             let _runtime_permit = runtime_permit;
             let _recovery_owner = recovery_owner;
@@ -362,17 +363,39 @@ impl<B: WorkspaceKvBackend> KvPackedReaderSession<B> {
                 let operation = Uuid::new_v4();
                 // Join observes this mutation's terminal response. Shutdown
                 // does not cancel a CAS future and then claim that it drained.
-                let result = match store
+                let mut cancelled = false;
+                let mut result = store
                     .renew_packed_reader_pin(&expected, operation, ttl_ns)
-                    .await
-                {
-                    Err(WorkspaceError::Backend(_)) => {
-                        store
-                            .renew_packed_reader_pin(&expected, operation, ttl_ns)
-                            .await
+                    .await;
+                for shift in 0..5u32 {
+                    if !matches!(
+                        result,
+                        Err(WorkspaceError::Backend(_) | WorkspaceError::Busy)
+                    ) {
+                        break;
                     }
-                    other => other,
-                };
+                    if shift > 0 {
+                        let delay = retry_base
+                            .saturating_mul(1u32 << (shift - 1))
+                            .min(Duration::from_millis(500));
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                cancelled = true;
+                                break;
+                            }
+                            _ = tokio::time::sleep(delay) => {},
+                        }
+                    } else if cancel.is_cancelled() {
+                        cancelled = true;
+                        break;
+                    }
+                    result = store
+                        .renew_packed_reader_pin(&expected, operation, ttl_ns)
+                        .await;
+                }
+                if cancelled {
+                    break;
+                }
                 match result {
                     Ok(pin) => *current.lock().unwrap() = Arc::new(pin),
                     Err(error) => {
@@ -515,20 +538,26 @@ impl<B: WorkspaceKvBackend> PackedReaderSession for KvPackedReaderSession<B> {
         let latest = self.store.inspect_packed_reader_pin(&expected).await?;
         if latest.state == PackedReaderPinState::Active {
             let operation = Uuid::new_v4();
-            match self
+            let mut result = self
                 .store
                 .release_packed_reader_pin(&latest, operation)
-                .await
-            {
-                Err(WorkspaceError::Backend(_)) => {
-                    self.store
-                        .release_packed_reader_pin(&latest, operation)
-                        .await?;
+                .await;
+            for shift in 0..5u32 {
+                if !matches!(
+                    result,
+                    Err(WorkspaceError::Backend(_) | WorkspaceError::Busy)
+                ) {
+                    break;
                 }
-                other => {
-                    other?;
+                if shift > 0 {
+                    tokio::time::sleep(Duration::from_millis(10u64 << (shift - 1))).await;
                 }
+                result = self
+                    .store
+                    .release_packed_reader_pin(&latest, operation)
+                    .await;
             }
+            result?;
         }
         *closed = true;
         Ok(())

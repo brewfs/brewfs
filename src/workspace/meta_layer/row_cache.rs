@@ -356,6 +356,7 @@ impl DerefMut for Rows {
 pub(crate) struct LeaseLocalFence {
     pub(super) cache: Arc<UpperRowCache>,
     pub(super) validity: Arc<crate::workspace::lifecycle::LeaseValidity>,
+    pub(super) untouched_ticket: Option<RowTicket>,
 }
 
 impl LeaseLocalFence {
@@ -364,6 +365,12 @@ impl LeaseLocalFence {
         ino: i64,
         expected: &[crate::workspace::model::InodeDelta],
     ) -> bool {
+        if ino != 1
+            && expected.is_empty()
+            && let Some(ticket) = self.untouched_ticket
+        {
+            return self.cache.ticket_is_current(ticket) && self.validity.authoritative();
+        }
         let same = matches!(
             self.cache.get(&RowKey::Inode(ino)),
             Some(RowValue::Inode(rows)) if rows.as_slice() == expected
@@ -543,6 +550,14 @@ impl UpperRowCache {
 
     pub(super) fn ticket(&self) -> RowTicket {
         RowTicket(self.generation.load(Ordering::Acquire))
+    }
+
+    pub(super) fn is_authoritative(&self) -> bool {
+        self.authoritative()
+    }
+
+    pub(super) fn ticket_is_current(&self, ticket: RowTicket) -> bool {
+        self.authoritative() && self.generation.load(Ordering::SeqCst) == ticket.0
     }
 
     fn evict_for_admission(&self, rows: &mut Rows) -> bool {

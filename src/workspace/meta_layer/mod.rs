@@ -147,6 +147,8 @@ pub struct WorkspaceMetaLayer<W> {
     metrics: Arc<WorkspaceMetrics>,
     row_cache_counters: Arc<RowCacheCounters>,
     empty_query_cache_enabled: bool,
+    untouched_upper_fast_path: bool,
+    head_layer_touched: std::sync::atomic::AtomicBool,
     lower: WorkspaceLower,
 }
 
@@ -334,6 +336,8 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             metrics: global_workspace_metrics(),
             row_cache_counters: Arc::new(RowCacheCounters::default()),
             empty_query_cache_enabled: true,
+            untouched_upper_fast_path: false,
+            head_layer_touched: std::sync::atomic::AtomicBool::new(false),
             lower: WorkspaceLower::Native,
         }
     }
@@ -422,6 +426,55 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
     pub fn with_empty_query_cache(mut self, enabled: bool) -> Self {
         self.empty_query_cache_enabled = enabled;
         self
+    }
+
+    pub fn with_untouched_upper_fast_path(mut self, enabled: bool) -> Self {
+        self.untouched_upper_fast_path = enabled;
+        self
+    }
+
+    pub(super) fn head_layer_proven_empty(&self, head: &LayerRecord) -> bool {
+        let max_untouched_next_sequence = if self
+            .packed_lower()
+            .is_some_and(|lower| lower.binding.binding_version == 1)
+        {
+            // Initial packed binding installation (`binding_version == 1`) requires
+            // `head.next_sequence == 1` (zero rows) and advances it to `2` as a
+            // topology fence without writing any delta rows.
+            2
+        } else {
+            1
+        };
+        self.untouched_upper_fast_path
+            && self.empty_query_cache_enabled
+            && self.lease_validity.is_some()
+            && !self
+                .head_layer_touched
+                .load(std::sync::atomic::Ordering::Acquire)
+            && self.row_caches_authoritative()
+            && self
+                .upper_rows
+                .as_ref()
+                .is_some_and(|cache| cache.is_authoritative())
+            && head.state == LayerState::Writable
+            && head.next_sequence <= max_untouched_next_sequence
+            && head.owned_slice_count == 0
+            && head.owned_bytes == 0
+    }
+
+    pub(super) fn packed_upper_proven_root_only(&self, layers: &[LayerRecord]) -> bool {
+        let [head, base] = layers else {
+            return false;
+        };
+        self.packed_lower()
+            .is_some_and(|lower| lower.binding.binding_version == 1)
+            && self.head_layer_proven_empty(head)
+            && base.state == LayerState::Sealed
+            && base.parent_layer_id.is_none()
+            && base.sealed_version == Some(1)
+            && base.next_sequence == 2
+            && base.owned_slice_count == 0
+            && base.owned_bytes == 0
     }
 
     fn empty_query_cache(&self) -> Option<&row_cache::UpperRowCache> {
@@ -557,19 +610,38 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             Ok(chain) => chain,
             Err(_) => return Ok(None),
         };
+        if ino != 1 && self.packed_upper_proven_root_only(&chain) {
+            return Ok(Some((chain, row_cache::Retained::new(Vec::new()))));
+        }
         let rows = match cache.get(&row_cache::RowKey::Inode(ino)) {
             Some(row_cache::RowValue::Inode(rows)) => rows,
             _ => {
                 let ticket = cache.ticket();
-                let rows = row_cache::Retained::new(
-                    self.store
+                let head_empty =
+                    self.packed_lower().is_none() && self.head_layer_proven_empty(&chain[0]);
+                let mut loaded = self
+                    .store
+                    .get_inode_deltas(InodeQuery {
+                        layer_ids: if head_empty {
+                            vec![chain[1].layer_id]
+                        } else {
+                            chain.iter().map(|layer| layer.layer_id).collect()
+                        },
+                        ino,
+                    })
+                    .await
+                    .map_err(workspace_to_meta)?;
+                if head_empty && !self.head_layer_proven_empty(&chain[0]) {
+                    loaded = self
+                        .store
                         .get_inode_deltas(InodeQuery {
                             layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
                             ino,
                         })
                         .await
-                        .map_err(workspace_to_meta)?,
-                );
+                        .map_err(workspace_to_meta)?;
+                }
+                let rows = row_cache::Retained::new(loaded);
                 cache.insert(
                     ticket,
                     row_cache::RowKey::Inode(ino),
@@ -588,12 +660,21 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
 
     /// A handle that re-checks the lease-proven local fence later (at the end
     /// of a read request) without the meta layer.
-    pub(super) fn lease_local_fence(&self) -> Option<row_cache::LeaseLocalFence> {
+    pub(super) fn lease_local_fence_for_layers(
+        &self,
+        layers: &[LayerRecord; 2],
+    ) -> Option<row_cache::LeaseLocalFence> {
         let validity = self.lease_validity.clone()?;
         let cache = self.upper_rows.clone()?;
-        self.packed_lower()
-            .is_some()
-            .then_some(row_cache::LeaseLocalFence { cache, validity })
+        self.packed_lower().is_some().then(|| {
+            let ticket = cache.ticket();
+            let untouched_ticket = self.packed_upper_proven_root_only(layers).then_some(ticket);
+            row_cache::LeaseLocalFence {
+                cache,
+                validity,
+                untouched_ticket,
+            }
+        })
     }
 
     fn namespace_row_cache(&self) -> Option<&row_cache::UpperRowCache> {
@@ -854,6 +935,8 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         }
         // Fence snapshots before the first await, including those captured
         // during replacement. A canceled replacement cannot certify a view.
+        self.head_layer_touched
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         let namespace_write = self.namespace_epoch.begin_write();
         let cache_commit = row_cache::CacheCommitGuard::new(
             self.upper_rows.as_deref(),
@@ -869,6 +952,8 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         // Discard any row read/refilled across the awaited replacement.
         self.local_head_progress.lock().unwrap().clear();
         self.invalidate_upper_rows();
+        self.head_layer_touched
+            .store(false, std::sync::atomic::Ordering::SeqCst);
         cache_commit.resolved();
         namespace_write.committed();
     }
@@ -919,6 +1004,9 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         prefetch_permissions: bool,
     ) -> Result<Resolution<InodeDelta>, MetaError> {
         let chain = self.chain().await?;
+        if ino != 1 && self.packed_upper_proven_root_only(&chain) {
+            return Ok(Resolution::Absent);
+        }
         let cache = self.upper_row_cache();
         let rows = match cache.and_then(|cache| cache.get(&row_cache::RowKey::Inode(ino))) {
             Some(row_cache::RowValue::Inode(rows)) => rows,
@@ -940,15 +1028,32 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                     );
                     return Ok(result);
                 }
-                let rows = row_cache::Retained::new(
-                    self.store
+                let head_empty = self.packed_lower().is_none()
+                    && chain.len() == 2
+                    && self.head_layer_proven_empty(&chain[0]);
+                let mut loaded = self
+                    .store
+                    .get_inode_deltas(InodeQuery {
+                        layer_ids: if head_empty {
+                            vec![chain[1].layer_id]
+                        } else {
+                            chain.iter().map(|layer| layer.layer_id).collect()
+                        },
+                        ino,
+                    })
+                    .await
+                    .map_err(workspace_to_meta)?;
+                if head_empty && !self.head_layer_proven_empty(&chain[0]) {
+                    loaded = self
+                        .store
                         .get_inode_deltas(InodeQuery {
                             layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
                             ino,
                         })
                         .await
-                        .map_err(workspace_to_meta)?,
-                );
+                        .map_err(workspace_to_meta)?;
+                }
+                let rows = row_cache::Retained::new(loaded);
                 if let (Some(cache), Some(ticket)) = (cache, ticket) {
                     cache.insert(
                         ticket,
@@ -1163,6 +1268,15 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         &self,
         ino: i64,
     ) -> Result<row_cache::Retained<PermissionSnapshot>, MetaError> {
+        if ino != 1
+            && let Ok(chain) = self.chain().await
+            && self.packed_upper_proven_root_only(&chain)
+        {
+            return Ok(row_cache::Retained::new(crate::observe_hot_path!(
+                PermissionMiss,
+                self.permission_snapshot(vec![ino], None).await
+            )?));
+        }
         let lease_bound = self.lease_validity.is_some() && self.row_caches_authoritative();
         let cache = self.upper_row_cache().filter(|_| lease_bound);
         let key = row_cache::RowKey::Permission(ino);
@@ -1202,6 +1316,23 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
     ) -> Result<Option<ResolvedDentry>, MetaError> {
         let fence = self.packed_metadata_fence().await?;
         let chain = self.chain().await?;
+        if self.packed_upper_proven_root_only(&chain)
+            && let Some(lower) = self.packed_lower()
+        {
+            let entry = lower.metadata.lookup_with_attr_bytes(parent, name).await?;
+            if self.packed_upper_proven_root_only(&chain) {
+                let result = Ok(entry.map(|(ino, attr)| ResolvedDentry {
+                    layer_id: lower.binding.base_layer_id,
+                    parent_ino: parent,
+                    name: name.to_vec(),
+                    ino,
+                    entry_type: file_type_code(attr.kind),
+                    sequence: 0,
+                }));
+                self.validate_packed_metadata_fence(fence).await?;
+                return result;
+            }
+        }
         let cache = self.upper_row_cache();
         let key = row_cache::RowKey::Dentry(parent, name.to_vec());
         let rows = match cache.and_then(|cache| cache.get(&key)) {
@@ -1242,15 +1373,36 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                         }
                         lookup.dentries
                     }
-                    None => self
-                        .store
-                        .get_dentry_deltas(DentryQuery {
-                            layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
-                            parent_ino: parent,
-                            name: Some(name.to_vec()),
-                        })
-                        .await
-                        .map_err(workspace_to_meta)?,
+                    None => {
+                        let head_empty = self.packed_lower().is_none()
+                            && chain.len() == 2
+                            && self.head_layer_proven_empty(&chain[0]);
+                        let mut loaded = self
+                            .store
+                            .get_dentry_deltas(DentryQuery {
+                                layer_ids: if head_empty {
+                                    vec![chain[1].layer_id]
+                                } else {
+                                    chain.iter().map(|layer| layer.layer_id).collect()
+                                },
+                                parent_ino: parent,
+                                name: Some(name.to_vec()),
+                            })
+                            .await
+                            .map_err(workspace_to_meta)?;
+                        if head_empty && !self.head_layer_proven_empty(&chain[0]) {
+                            loaded = self
+                                .store
+                                .get_dentry_deltas(DentryQuery {
+                                    layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
+                                    parent_ino: parent,
+                                    name: Some(name.to_vec()),
+                                })
+                                .await
+                                .map_err(workspace_to_meta)?;
+                        }
+                        loaded
+                    }
                 });
                 if let (Some(cache), Some(ticket)) = (cache, ticket) {
                     cache.insert(ticket, key, row_cache::RowValue::Dentry(rows.clone()));
@@ -2721,7 +2873,14 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
         // Only an unlinked inode needs the orphan-removal commit. The common
         // close of a linked file skips the mutation version entirely; the
         // loop below re-reads the inode under a fresh version before writing.
+        let head_empty = remove
+            && self
+                .chain()
+                .await?
+                .first()
+                .is_some_and(|head| self.head_layer_proven_empty(head));
         let remove = remove
+            && !head_empty
             && self
                 .resolve_inode_delta(ino)
                 .await?
@@ -2776,6 +2935,21 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
     ) -> Result<Option<(i64, FileAttr)>, MetaError> {
         validate_name_bytes(name)?;
         let fence = self.packed_metadata_fence().await?;
+        if let Some(lower) = self.packed_lower() {
+            let chain = self.chain().await?;
+            if self.packed_upper_proven_root_only(&chain) {
+                let entry = lower.metadata.lookup_with_attr_bytes(parent, name).await?;
+                if self.packed_upper_proven_root_only(&chain) {
+                    let result = match entry {
+                        Some((ino, attr)) if ino != 1 => Some((ino, attr)),
+                        Some((ino, _)) => self.stat(ino).await?.map(|attr| (ino, attr)),
+                        None => None,
+                    };
+                    self.validate_packed_metadata_fence(fence).await?;
+                    return Ok(result);
+                }
+            }
+        }
         let result = match self.resolve_dentry_for_lookup(parent, name, true).await? {
             Some(entry) => {
                 let attr = if self.packed_lower().is_none()
@@ -2843,15 +3017,31 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
                 Some(row_cache::RowValue::Dentry(rows)) => (rows, None),
                 _ => {
                     let ticket = cache.ticket();
-                    let rows = self
+                    let head_empty = chain.len() == 2 && self.head_layer_proven_empty(&chain[0]);
+                    let mut rows = self
                         .store
                         .get_dentry_deltas(DentryQuery {
-                            layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
+                            layer_ids: if head_empty {
+                                vec![chain[1].layer_id]
+                            } else {
+                                chain.iter().map(|layer| layer.layer_id).collect()
+                            },
                             parent_ino: ino,
                             name: None,
                         })
                         .await
                         .map_err(workspace_to_meta)?;
+                    if head_empty && !self.head_layer_proven_empty(&chain[0]) {
+                        rows = self
+                            .store
+                            .get_dentry_deltas(DentryQuery {
+                                layer_ids: chain.iter().map(|layer| layer.layer_id).collect(),
+                                parent_ino: ino,
+                                name: None,
+                            })
+                            .await
+                            .map_err(workspace_to_meta)?;
+                    }
                     (
                         row_cache::Retained::new(rows),
                         Some((cache, ticket, key.clone())),
@@ -4091,6 +4281,15 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
             return Err(MetaError::NotFound(inode));
         }
         let chain = self.chain().await?;
+        if self.packed_upper_proven_root_only(&chain)
+            && let Some(lower) = self.packed_lower()
+        {
+            let value = lower.metadata.get_xattr_bytes(inode, name).await?;
+            if self.packed_upper_proven_root_only(&chain) {
+                self.validate_packed_metadata_fence(fence).await?;
+                return Ok(value);
+            }
+        }
         let cache = self.upper_row_cache();
         let key = row_cache::RowKey::Xattr(inode, name.to_vec());
         let rows = match cache.and_then(|cache| cache.get(&key)) {
@@ -4483,11 +4682,16 @@ impl<W: WorkspaceStore + 'static> WorkspaceReadPlanProvider for WorkspaceMetaLay
             };
         }
         let chain = self.chain().await?;
-        let layer_ids: Vec<_> = chain.iter().map(|layer| layer.layer_id).collect();
+        let head_empty = chain.len() == 2 && self.head_layer_proven_empty(&chain[0]);
+        let layer_ids: Vec<_> = if head_empty {
+            vec![chain[1].layer_id]
+        } else {
+            chain.iter().map(|layer| layer.layer_id).collect()
+        };
         let range_start = plan_range.start;
         let range_end = plan_range.end;
         let try_small_snapshot = chunk_index == 0 && inode.size <= self.chunk_size;
-        let rows = kernel_cache::retry_busy_metadata_read(|| {
+        let mut rows = kernel_cache::retry_busy_metadata_read(|| {
             let query = ExtentQuery {
                 layer_ids: layer_ids.clone(),
                 ino,
@@ -4505,6 +4709,27 @@ impl<W: WorkspaceStore + 'static> WorkspaceReadPlanProvider for WorkspaceMetaLay
             }
         })
         .await?;
+        if head_empty && !self.head_layer_proven_empty(&chain[0]) {
+            let full_ids: Vec<_> = chain.iter().map(|layer| layer.layer_id).collect();
+            rows = kernel_cache::retry_busy_metadata_read(|| {
+                let query = ExtentQuery {
+                    layer_ids: full_ids.clone(),
+                    ino,
+                    chunk_index,
+                    range_start,
+                    range_end,
+                };
+                async move {
+                    if try_small_snapshot {
+                        self.store.get_small_file_extents(query).await
+                    } else {
+                        self.store.get_extent_deltas(query).await
+                    }
+                    .map_err(workspace_to_meta)
+                }
+            })
+            .await?;
+        }
         let extents = resolve_extents(&chain, &rows, ino, chunk_index, plan_range)
             .map_err(workspace_to_meta)?;
         let segments = extents

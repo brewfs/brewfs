@@ -778,7 +778,7 @@ pub(super) async fn begin_request<W: WorkspaceStore + 'static>(
         inodes: inodes.clone(),
     });
     let local_fence = if fused {
-        meta.lease_local_fence()
+        meta.lease_local_fence_for_layers(&layers)
     } else {
         None
     };
@@ -1070,10 +1070,11 @@ pub(super) async fn prepare<W: WorkspaceStore + 'static>(
         offset,
         end,
     );
-    let rows = if matches!(
-        cache.and_then(|c| c.get(&key)),
-        Some(super::row_cache::RowValue::EmptyUpper(_))
-    ) {
+    let rows = if meta.packed_upper_proven_root_only(&layers)
+        || matches!(
+            cache.and_then(|c| c.get(&key)),
+            Some(super::row_cache::RowValue::EmptyUpper(_))
+        ) {
         meta.row_cache_counters
             .extent_empty_hits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

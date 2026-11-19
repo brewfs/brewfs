@@ -437,11 +437,15 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         let cache = self.empty_query_cache();
         let key =
             row_cache::RowKey::EmptyDirectory(row_cache::ReadViewKey::new(&guard, &layers), ino);
-        let cached_empty = matches!(
-            cache.and_then(|c| c.get(&key)),
-            Some(row_cache::RowValue::EmptyUpper(_))
-        );
-        let ticket = cache.map(row_cache::UpperRowCache::ticket);
+        let untouched_empty = self.packed_upper_proven_root_only(&layers);
+        let cached_empty = untouched_empty
+            || matches!(
+                cache.and_then(|c| c.get(&key)),
+                Some(row_cache::RowValue::EmptyUpper(_))
+            );
+        let ticket = (!untouched_empty)
+            .then(|| cache.map(row_cache::UpperRowCache::ticket))
+            .flatten();
         let mut native_empty = true;
         if cached_empty {
             self.row_cache_counters

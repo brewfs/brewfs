@@ -29,6 +29,7 @@ fn retired_cache_fences_old_readers_without_erasing_commit_uncertainty() {
     let old_reader = LeaseLocalFence {
         cache: cache.clone(),
         validity: lease,
+        untouched_ticket: None,
     };
     assert!(old_reader.unchanged(1, &[]));
     assert!(
@@ -299,6 +300,7 @@ async fn canceling_the_await_disables_authority_even_with_a_live_lease() {
     let fence = LeaseLocalFence {
         cache: cache.clone(),
         validity: validity.clone(),
+        untouched_ticket: None,
     };
     warm(&cache, 1);
     assert!(fence.unchanged(1, &[]));

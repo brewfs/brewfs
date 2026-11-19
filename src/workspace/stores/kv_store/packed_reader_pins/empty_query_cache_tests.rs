@@ -184,3 +184,96 @@ async fn empty_query_cache_requires_an_authoritative_local_lease() {
     assert_eq!(metric(&f, "directory_empty_cache_hits"), 0);
     f.reader.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn untouched_packed_upper_serves_lookup_open_read_and_close_with_zero_backend_reads() {
+    let validity = lease();
+    let f = fixture_with_options(false, packed().await, Some(validity.clone()), true).await;
+    // Warm the layer_pair once if not already cached, then zero all backend counters.
+    let _ = f.meta.stat(1).await.unwrap();
+    f.backend.timed_reads.store(0, Ordering::SeqCst);
+    f.backend.consistent_reads.store(0, Ordering::SeqCst);
+    f.backend.point_reads.store(0, Ordering::SeqCst);
+    f.backend.bounded_reads.store(0, Ordering::SeqCst);
+
+    for range in [0u64..64, 64..128, 128..256] {
+        let (ino, attr) = f
+            .meta
+            .lookup_with_attr(1, "nonzero")
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(ino, 400);
+        let fh = f.vfs.open(ino, attr, true, false, false).await.unwrap();
+        let bytes = f
+            .vfs
+            .read(fh, range.start, (range.end - range.start) as usize)
+            .await
+            .unwrap();
+        assert_eq!(bytes, f.payload[range.start as usize..range.end as usize]);
+        f.vfs.close(fh).await.unwrap();
+    }
+
+    assert_eq!(f.backend.timed_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(f.backend.consistent_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(f.backend.point_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(f.backend.bounded_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(metric(&f, "extent_queries"), 0);
+    assert_eq!(metric(&f, "extent_empty_cache_hits"), 3);
+
+    // Revoking lease proof immediately restores remote fenced queries.
+    validity.revoke();
+    let fh = f
+        .vfs
+        .open(
+            400,
+            f.vfs.stat("/nonzero").await.unwrap(),
+            true,
+            false,
+            false,
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.vfs.read(fh, 0, 64).await.unwrap(), f.payload[..64]);
+    f.vfs.close(fh).await.unwrap();
+    assert!(metric(&f, "extent_queries") > 0);
+    f.reader.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn untouched_packed_upper_immediately_observes_first_local_mutation() {
+    let f = fixture_with_options(false, packed().await, Some(lease()), true).await;
+    assert_eq!(read(&f, 0, 256).await, f.payload[..256]);
+    assert_eq!(metric(&f, "extent_queries"), 0);
+
+    let fh = f
+        .vfs
+        .open(
+            400,
+            f.vfs.stat("/nonzero").await.unwrap(),
+            true,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    f.vfs.write(fh, 16, OVERWRITE).await.unwrap();
+    f.vfs.flush(fh).await.unwrap();
+    let mut expected = f.payload[..256].to_vec();
+    expected[16..16 + OVERWRITE.len()].copy_from_slice(OVERWRITE);
+    assert_eq!(read(&f, 0, 256).await, expected);
+    f.vfs.close(fh).await.unwrap();
+
+    let created = f.meta.create_file(1, "created".into()).await.unwrap();
+    assert_eq!(f.meta.lookup(1, "created").await.unwrap(), Some(created));
+    f.meta.unlink(1, "nonzero").await.unwrap();
+    assert!(
+        f.meta
+            .lookup_with_attr(1, "nonzero")
+            .await
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(names(&f).await, vec![b"created".to_vec()]);
+    f.reader.shutdown().await.unwrap();
+}
