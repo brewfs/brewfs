@@ -1996,7 +1996,7 @@ where
     }
     let block_store = Arc::new(store);
     let gc_cancel = tokio_util::sync::CancellationToken::new();
-    let gc_task = if args.workspace_operator_managed {
+    let gc_task = if args.workspace_operator_managed || workspace_record.upper_bucket.is_some() {
         None
     } else {
         let cancel = gc_cancel.clone();

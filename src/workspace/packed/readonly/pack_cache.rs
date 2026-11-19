@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, Weak};
-use tokio::io::{AsyncReadExt, AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 use tokio::sync::Notify;
 
 // Four HEADs and four body drivers, each with transport's maximum 4096-byte
@@ -591,7 +591,7 @@ impl PackCache {
                 if remaining == 0 {
                     return Ok(None);
                 }
-                let length = remaining.min(64 << 10) as usize;
+                let length = remaining.min(512 << 10) as usize;
                 let bytes = cache.read_entry(&entry, offset, length).await?;
                 Ok(Some((
                     bytes::Bytes::from(bytes),
@@ -625,10 +625,25 @@ impl PackCache {
             }
             changed.await;
         }
-        let mut file = tokio::fs::File::open(&entry.file).await?;
-        file.seek(std::io::SeekFrom::Start(offset)).await?;
-        let mut output = vec![0; length];
-        file.read_exact(&mut output).await?;
+        let path = entry.file.clone();
+        let output = tokio::task::spawn_blocking(move || -> std::io::Result<Vec<u8>> {
+            let mut buf = vec![0u8; length];
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::FileExt;
+                let file = std::fs::File::open(&path)?;
+                file.read_exact_at(&mut buf, offset)?;
+            }
+            #[cfg(not(unix))]
+            {
+                use std::io::{Read, Seek, SeekFrom};
+                let mut file = std::fs::File::open(&path)?;
+                file.seek(SeekFrom::Start(offset))?;
+                file.read_exact(&mut buf)?;
+            }
+            Ok(buf)
+        })
+        .await??;
         self.local_bytes.fetch_add(length as u64, Ordering::Relaxed);
         Ok(output)
     }

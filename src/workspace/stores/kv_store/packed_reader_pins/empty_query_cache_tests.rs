@@ -277,3 +277,57 @@ async fn untouched_packed_upper_immediately_observes_first_local_mutation() {
     assert_eq!(names(&f).await, vec![b"created".to_vec()]);
     f.reader.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn untouched_packed_upper_refreshes_expired_kernel_cache_deadline_with_zero_backend_reads() {
+    let validity = lease();
+    let f = fixture_with_options(false, packed().await, Some(validity.clone()), true).await;
+    let ttl = std::time::Duration::from_millis(5);
+    let mut prev = f
+        .meta
+        .kernel_metadata_cache_deadline(ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    f.backend.timed_reads.store(0, Ordering::SeqCst);
+    f.backend.consistent_reads.store(0, Ordering::SeqCst);
+    f.backend.point_reads.store(0, Ordering::SeqCst);
+    f.backend.bounded_reads.store(0, Ordering::SeqCst);
+
+    for _ in 0..3 {
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        let next = f
+            .meta
+            .kernel_metadata_cache_deadline(ttl)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(next > prev);
+        prev = next;
+    }
+    assert_eq!(f.backend.timed_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(f.backend.consistent_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(f.backend.point_reads.load(Ordering::SeqCst), 0);
+    assert_eq!(f.backend.bounded_reads.load(Ordering::SeqCst), 0);
+
+    // Revoking local lease proof immediately restores remote authority checks.
+    validity.revoke();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    let _ = f
+        .meta
+        .kernel_metadata_cache_deadline(ttl)
+        .await
+        .unwrap()
+        .unwrap();
+    let remote_reads = f.backend.timed_reads.load(Ordering::SeqCst)
+        + f.backend.consistent_reads.load(Ordering::SeqCst)
+        + f.backend.point_reads.load(Ordering::SeqCst)
+        + f.backend.bounded_reads.load(Ordering::SeqCst);
+    assert!(remote_reads > 0);
+
+    // Stopping reader admission fences subsequent kernel-cache refreshes.
+    f.reader.stop_admission();
+    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    assert!(f.meta.kernel_metadata_cache_deadline(ttl).await.is_err());
+    f.reader.shutdown().await.unwrap();
+}

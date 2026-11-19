@@ -513,6 +513,7 @@ pub struct SnapshotIndexReader<B: ObjectBackend + Clone> {
     pages: Cache<([u8; 32], SnapshotObjectKind, u64), Arc<SnapshotRetainedIndexPage>>,
     cache_ownership: Arc<SnapshotIndexCacheOwnership>,
     configured_bytes: u64,
+    profile: super::super::AccessProfile,
     budget: Arc<SnapshotMountBudget>,
     demand_pipeline: tokio::sync::Mutex<SnapshotReaderRuntime<B>>,
     group_metadata:
@@ -671,12 +672,13 @@ impl<B: ObjectBackend + Clone + 'static> SnapshotIndexReader<B> {
         budget: Arc<SnapshotMountBudget>,
         profile: super::super::AccessProfile,
     ) -> Self {
-        // Sequential groups carry the small-file data itself. Retain complete
-        // packs in the existing cache, still bounded by the mount's ledger.
+        // Retain GroupMeta across both SequentialSmallFile (inline payload) and
+        // RandomSmallFile (100k+ file lookup/extent directories) within the
+        // mount's declared Metadata ledger.
         let group_bytes = if profile == super::super::AccessProfile::SequentialSmallFile {
             (cache_bytes / 4).min(64 << 20)
         } else {
-            (cache_bytes / 16).min(8 << 20)
+            (cache_bytes / 2).min(64 << 20)
         };
         Self {
             client,
@@ -689,19 +691,20 @@ impl<B: ObjectBackend + Clone + 'static> SnapshotIndexReader<B> {
                 .build(),
             cache_ownership: Arc::new(SnapshotIndexCacheOwnership::new(cache_bytes)),
             configured_bytes: cache_bytes,
+            profile,
             group_metadata: super::read_cache::RetainedMetadata::new(
-                group_bytes.min(budget.capacity(SnapshotBudgetPool::Metadata) / 4),
+                group_bytes.min(budget.capacity(SnapshotBudgetPool::Metadata) / 3),
                 budget.clone(),
             ),
             group_directories: super::read_cache::RetainedMetadata::new(
-                (cache_bytes / 64)
-                    .min(4 << 20)
-                    .min(budget.capacity(SnapshotBudgetPool::Metadata) / 16),
+                (cache_bytes / 8)
+                    .min(16 << 20)
+                    .min(budget.capacity(SnapshotBudgetPool::Metadata) / 8),
                 budget.clone(),
             ),
             frame_directories: super::read_cache::RetainedMetadata::new(
-                (cache_bytes / 32)
-                    .min(4 << 20)
+                (cache_bytes / 8)
+                    .min(16 << 20)
                     .min(budget.capacity(SnapshotBudgetPool::Metadata) / 8),
                 budget.clone(),
             ),
@@ -869,17 +872,21 @@ impl<B: ObjectBackend + Clone + 'static> SnapshotIndexReader<B> {
         if let Some(coordinator) = &runtime.coordinator {
             return Ok(coordinator.clone());
         }
+        let mut limits = super::pipeline::SnapshotPipelineLimits::default();
+        if self.profile == super::super::AccessProfile::RandomSmallFile {
+            limits.collection_delay = std::time::Duration::ZERO;
+        }
         let coordinator = if self.payload_retention.is_some() {
             super::pipeline::SnapshotDemandCoordinator::new_authenticated(
                 self.client.clone(),
                 self.budget.clone(),
-                super::pipeline::SnapshotPipelineLimits::default(),
+                limits,
             )?
         } else {
             super::pipeline::SnapshotDemandCoordinator::new(
                 self.client.clone(),
                 self.budget.clone(),
-                super::pipeline::SnapshotPipelineLimits::default(),
+                limits,
             )?
         };
         runtime.coordinator = Some(coordinator.clone());

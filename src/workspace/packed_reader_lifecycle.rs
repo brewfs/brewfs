@@ -76,6 +76,10 @@ pub trait PackedReaderSession: Send + Sync {
     fn binding(&self) -> &PackedLowerBinding;
     fn mount_budget(&self) -> Arc<SnapshotMountBudget>;
     fn retain_request(&self) -> Result<PackedReaderRequestOwner, WorkspaceError>;
+    /// True while local session admission is open and heartbeat has not fenced.
+    fn is_accepting(&self) -> bool {
+        true
+    }
     /// Close new request admission while lease renewal protects draining I/O.
     fn stop_admission(&self);
     async fn validate(&self) -> Result<(), WorkspaceError>;
@@ -495,6 +499,10 @@ impl<B: WorkspaceKvBackend> PackedReaderSession for KvPackedReaderSession<B> {
             return Err(WorkspaceError::Fenced);
         }
         Ok(())
+    }
+    fn is_accepting(&self) -> bool {
+        let state = self.local.state.lock().unwrap();
+        state.accepting && !state.fenced
     }
     fn stop_admission(&self) {
         self.local.state.lock().unwrap().accepting = false;

@@ -122,6 +122,22 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         let Some(deadline) = started.checked_add(ttl) else {
             return Ok(None);
         };
+        if cache.layers.is_some()
+            && cache.guard.as_ref() == Some(&guard)
+            && self.untouched_upper_fast_path
+            && self.lease_validity.is_some()
+            && self.row_caches_authoritative()
+            && self.packed_lower().is_none_or(|lower| {
+                lower
+                    .authority
+                    .reader_session()
+                    .is_none_or(|reader| reader.is_accepting())
+            })
+        {
+            cache.deadline = Some(deadline);
+            cache.ttl = ttl;
+            return Ok(Some(deadline));
+        }
         let layers = retry_busy_metadata_read(|| async {
             let chain = self
                 .store
