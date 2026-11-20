@@ -678,7 +678,7 @@ impl<B: ObjectBackend + Clone + 'static> SnapshotIndexReader<B> {
         let group_bytes = if profile == super::super::AccessProfile::SequentialSmallFile {
             (cache_bytes / 4).min(64 << 20)
         } else {
-            (cache_bytes / 2).min(64 << 20)
+            cache_bytes.min(128 << 20)
         };
         Self {
             client,
@@ -693,7 +693,7 @@ impl<B: ObjectBackend + Clone + 'static> SnapshotIndexReader<B> {
             configured_bytes: cache_bytes,
             profile,
             group_metadata: super::read_cache::RetainedMetadata::new(
-                group_bytes.min(budget.capacity(SnapshotBudgetPool::Metadata) / 3),
+                group_bytes.min(budget.capacity(SnapshotBudgetPool::Metadata) / 2),
                 budget.clone(),
             ),
             group_directories: super::read_cache::RetainedMetadata::new(
