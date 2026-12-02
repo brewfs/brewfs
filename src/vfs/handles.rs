@@ -45,6 +45,13 @@ pub trait DirectoryPageSource: Send + Sync {
         Ok(false)
     }
 
+    /// Fast-path check for the very first read at offset 0 right after opendir.
+    /// Returns true only when an exclusive lease and local namespace epoch prove
+    /// no upper mutation has occurred since opendir captured this handle.
+    fn is_locally_fresh_for_first_read(&self) -> bool {
+        false
+    }
+
     async fn read_page_owned(
         &self,
         ino: i64,
@@ -650,6 +657,7 @@ pub struct DirHandle {
     pub(crate) attr: Option<FileAttr>,
     pub(crate) entries: Vec<DirEntry>,
     pub(crate) page_source: Option<Arc<dyn DirectoryPageSource>>,
+    pub(crate) has_been_read: AtomicBool,
     #[allow(dead_code)]
     pub(crate) opened_at: Instant,
     /// Background task handle for batch attribute prefetching
@@ -667,6 +675,7 @@ impl DirHandle {
             attr: None,
             entries,
             page_source: None,
+            has_been_read: AtomicBool::new(false),
             opened_at: Instant::now(),
             prefetch_task: None,
             prefetch_done: Arc::new(AtomicBool::new(false)),
@@ -685,6 +694,7 @@ impl DirHandle {
             attr: None,
             entries,
             page_source: None,
+            has_been_read: AtomicBool::new(false),
             opened_at: Instant::now(),
             prefetch_task: Some(task),
             prefetch_done: done_flag,
@@ -698,6 +708,7 @@ impl DirHandle {
             attr: None,
             entries: Vec::new(),
             page_source: Some(page_source),
+            has_been_read: AtomicBool::new(false),
             opened_at: Instant::now(),
             prefetch_task: None,
             prefetch_done: Arc::new(AtomicBool::new(true)),
@@ -719,6 +730,7 @@ impl DirHandle {
 
     /// Get entries starting from offset, limited to MAX_READDIR_ENTRIES
     pub(crate) fn get_entries(&self, offset: u64) -> Vec<DirEntry> {
+        self.has_been_read.store(true, Ordering::Release);
         if self.page_source.is_some() {
             return Vec::new();
         }
@@ -754,6 +766,7 @@ impl DirHandle {
         offset: u64,
         max_entries: usize,
     ) -> Result<Vec<RawDirEntry>, MetaError> {
+        self.has_been_read.store(true, Ordering::Release);
         if let Some(source) = &self.page_source {
             return source.read_page(self.ino, offset, max_entries).await;
         }
@@ -779,6 +792,7 @@ impl DirHandle {
         offset: u64,
         max_entries: usize,
     ) -> Result<OwnedDirectoryPage, MetaError> {
+        self.has_been_read.store(true, Ordering::Release);
         if let Some(source) = &self.page_source {
             source.read_page_owned(self.ino, offset, max_entries).await
         } else {

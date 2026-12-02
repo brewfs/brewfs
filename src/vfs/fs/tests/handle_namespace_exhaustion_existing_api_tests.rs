@@ -411,6 +411,8 @@ async fn packed_fixture() -> PackedFixture {
             consistency: SnapshotSourceConsistency::BestEffortDetected,
             hardlink_policy: SnapshotSourceHardlinkPolicy::VisibleLinks,
             file_limits: SnapshotSourceFileLimits::default(),
+            pack_prefixes: Vec::new(),
+            pack_exclude_prefixes: Vec::new(),
         },
     )
     .await

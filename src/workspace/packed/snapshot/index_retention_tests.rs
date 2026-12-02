@@ -200,6 +200,60 @@ async fn cached_group_descent_does_not_decode_unselected_records() {
 }
 
 #[tokio::test]
+async fn cached_group_weighted_cursor_does_not_decode_records() {
+    GROUP_WEIGHT_DECODES
+        .scope(std::cell::Cell::new(0), async {
+            let backend = CountingBackend::default();
+            backend.open();
+            let root = group_tree(&backend, 1).await;
+            let reader = SnapshotIndexReader::new(ObjectClient::new(backend.clone()), 4 << 20);
+            let root_page = reader.load(&root).await.unwrap();
+            let total = root_page.total_weight;
+            let lower = vec![1; 32];
+            let mut upper = lower.clone();
+            upper.extend_from_slice(&[0xff; 64]);
+            // Warm the leaf page via one weighted_cursor + next_weighted call.
+            let mut warm = reader
+                .weighted_cursor(&root, &lower, &upper, 0, total)
+                .await
+                .unwrap();
+            let first = reader
+                .next_weighted(&root, &mut warm)
+                .await
+                .unwrap()
+                .unwrap();
+            let reads_after_warm = backend.range_calls.load(Ordering::SeqCst);
+            GROUP_WEIGHT_DECODES.with(|count| count.set(0));
+            for offset in [0u64, 1, 5, total.saturating_sub(1)] {
+                let mut cursor = reader
+                    .weighted_cursor(&root, &lower, &upper, offset, total)
+                    .await
+                    .unwrap();
+                let got = reader
+                    .next_weighted(&root, &mut cursor)
+                    .await
+                    .unwrap()
+                    .unwrap();
+                if offset == 0 {
+                    assert_eq!(got.0.first_key, first.0.first_key);
+                    assert_eq!(got.1, 0);
+                }
+            }
+            assert_eq!(
+                backend.range_calls.load(Ordering::SeqCst) - reads_after_warm,
+                0,
+                "cached weighted cursor scans must not re-fetch index pages"
+            );
+            assert_eq!(
+                GROUP_WEIGHT_DECODES.with(|count| count.get()),
+                0,
+                "cached weighted cursor scans must reuse validated prefix weights"
+            );
+        })
+        .await;
+}
+
+#[tokio::test]
 async fn cached_group_child_still_checks_every_parent_claim() {
     let backend = CountingBackend::default();
     backend.open();

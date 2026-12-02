@@ -1934,6 +1934,114 @@ fn native_parent_cache_namespace(
     ))?)
 }
 
+#[cfg(all(feature = "workspace", target_os = "linux"))]
+async fn warm_executable_text_pages() {
+    use std::os::unix::fs::FileExt;
+
+    const MADV_POPULATE_READ: libc::c_int = 22;
+
+    let _ = tokio::task::spawn_blocking(|| {
+        let Ok(exe_path) = std::fs::read_link("/proc/self/exe") else {
+            return;
+        };
+        let exe_str = exe_path.to_string_lossy();
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+            return;
+        };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let Ok(page_size) = usize::try_from(page_size) else {
+            return;
+        };
+        if page_size == 0 {
+            return;
+        }
+        let mut exe_file = None;
+        let mut fallback_buf = Vec::new();
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(range) = parts.next() else {
+                continue;
+            };
+            let Some(perms) = parts.next() else {
+                continue;
+            };
+            if perms != "r-xp" && perms != "r--p" {
+                continue;
+            }
+            let Some(offset_hex) = parts.next() else {
+                continue;
+            };
+            if parts.nth(2).is_none() || !line.trim_end().ends_with(exe_str.as_ref()) {
+                continue;
+            }
+            let Some((start_hex, end_hex)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end), Ok(file_offset)) = (
+                usize::from_str_radix(start_hex, 16),
+                usize::from_str_radix(end_hex, 16),
+                u64::from_str_radix(offset_hex, 16),
+            ) else {
+                continue;
+            };
+            if end <= start {
+                continue;
+            }
+            let len = end - start;
+            let page_count = len.div_ceil(page_size);
+            let mut resident = vec![0u8; page_count];
+            // SAFETY: `start..end` is a live page-aligned read-only/executable
+            // mapping of our own binary from `/proc/self/maps`, and `resident`
+            // has exact length `ceil(len / page_size)`.
+            let mincore_ok = unsafe {
+                libc::mincore(
+                    start as *mut libc::c_void,
+                    len,
+                    resident.as_mut_ptr().cast::<libc::c_uchar>(),
+                ) == 0
+            };
+            if mincore_ok
+                && resident
+                    .iter()
+                    .filter(|&&b| b & 1 != 0)
+                    .count()
+                    .saturating_mul(100)
+                    >= page_count.saturating_mul(98)
+            {
+                continue;
+            }
+            // SAFETY: `MADV_POPULATE_READ` synchronously prefaults read-only
+            // pages into page cache and PTEs without modifying or locking memory.
+            let populated =
+                unsafe { libc::madvise(start as *mut libc::c_void, len, MADV_POPULATE_READ) == 0 };
+            if !populated {
+                let file = match exe_file.as_ref() {
+                    Some(file) => file,
+                    None => match std::fs::File::open(&exe_path) {
+                        Ok(file) => exe_file.insert(file),
+                        Err(_) => continue,
+                    },
+                };
+                if fallback_buf.is_empty() {
+                    fallback_buf.resize(4 * 1024 * 1024, 0);
+                }
+                let mut pos = 0usize;
+                while pos < len {
+                    let chunk = (len - pos).min(fallback_buf.len());
+                    match file.read_at(&mut fallback_buf[..chunk], file_offset + pos as u64) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => pos += read,
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[cfg(all(feature = "workspace", not(target_os = "linux")))]
+async fn warm_executable_text_pages() {}
+
 #[cfg(feature = "workspace")]
 async fn mount_workspace_with_catalog<S, W>(
     layout: ChunkLayout,
@@ -1996,36 +2104,7 @@ where
     }
     let block_store = Arc::new(store);
     let gc_cancel = tokio_util::sync::CancellationToken::new();
-    let gc_task = if args.workspace_operator_managed || workspace_record.upper_bucket.is_some() {
-        None
-    } else {
-        let cancel = gc_cancel.clone();
-        let gc = WorkspaceGc::new(
-            workspace_store.clone(),
-            Arc::new(workspace::gc::CatalogGcBlocks::new(
-                workspace_store.clone(),
-                block_store.clone(),
-            )),
-            layout,
-            DEFAULT_LEASE_TTL.saturating_mul(2),
-            DEFAULT_LEASE_TTL.saturating_mul(2),
-        );
-        Some(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(DEFAULT_LEASE_TTL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval.tick().await;
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = interval.tick() => {
-                        if let Err(error) = gc.run_once().await {
-                            tracing::warn!(?error, "workspace layer/orphan GC cycle failed");
-                        }
-                    }
-                }
-            }
-        }))
-    };
+    let mut gc_task = None;
     let mut packed_metadata = None;
     let mut packed_vfs = None;
     let mut packed_mount_attempted = false;
@@ -2048,6 +2127,37 @@ where
                 holder_generation: view.holder_generation,
             })
             .await?;
+        if !args.workspace_operator_managed
+            && workspace_record.upper_bucket.is_none()
+            && binding.is_none()
+        {
+            let cancel = gc_cancel.clone();
+            let gc = WorkspaceGc::new(
+                workspace_store.clone(),
+                Arc::new(workspace::gc::CatalogGcBlocks::new(
+                    workspace_store.clone(),
+                    block_store.clone(),
+                )),
+                layout,
+                DEFAULT_LEASE_TTL.saturating_mul(2),
+                DEFAULT_LEASE_TTL.saturating_mul(2),
+            );
+            gc_task = Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(DEFAULT_LEASE_TTL);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            if let Err(error) = gc.run_once().await {
+                                tracing::warn!(?error, "workspace layer/orphan GC cycle failed");
+                            }
+                        }
+                    }
+                }
+            }));
+        }
         if let Some(socket) = std::env::var_os("BREWFS_PARENT_READ_CACHE_SOCKET") {
             anyhow::ensure!(
                 binding.is_none() && workspace_record.upper_bucket.is_none(),
@@ -2129,15 +2239,46 @@ where
             Err(std::env::VarError::NotPresent) => true,
             _ => anyhow::bail!("BREWFS_WORKSPACE_EMPTY_QUERY_CACHE must be 0 or 1"),
         };
-        let untouched_upper_fast_path = match std::env::var("BREWFS_WORKSPACE_UNTOUCHED_UPPER_FAST_PATH") {
-            Ok(value) if value == "0" => false,
-            Ok(value) if value == "1" => true,
-            Err(std::env::VarError::NotPresent) => true,
-            _ => anyhow::bail!("BREWFS_WORKSPACE_UNTOUCHED_UPPER_FAST_PATH must be 0 or 1"),
+        let untouched_upper_fast_path = match args.workspace_untouched_upper_fast_path {
+            Some(value) => value,
+            None => match std::env::var("BREWFS_WORKSPACE_UNTOUCHED_UPPER_FAST_PATH") {
+                Ok(value) if value == "0" || value.eq_ignore_ascii_case("false") => false,
+                Ok(value) if value == "1" || value.eq_ignore_ascii_case("true") => true,
+                Err(std::env::VarError::NotPresent) => true,
+                _ => anyhow::bail!(
+                    "BREWFS_WORKSPACE_UNTOUCHED_UPPER_FAST_PATH must be 0, 1, false, or true"
+                ),
+            },
+        };
+        let packed_untouched_tracker = match args.workspace_packed_untouched_tracker {
+            Some(value) => value,
+            None => match std::env::var("BREWFS_WORKSPACE_PACKED_UNTOUCHED_TRACKER") {
+                Ok(value) if value == "0" || value.eq_ignore_ascii_case("false") => false,
+                Ok(value) if value == "1" || value.eq_ignore_ascii_case("true") => true,
+                Err(std::env::VarError::NotPresent) => true,
+                _ => anyhow::bail!(
+                    "BREWFS_WORKSPACE_PACKED_UNTOUCHED_TRACKER must be 0, 1, false, or true"
+                ),
+            },
+        };
+        let packed_untouched_paths = match args.workspace_packed_untouched_paths.clone() {
+            Some(paths) => paths,
+            None => match std::env::var("BREWFS_WORKSPACE_PACKED_UNTOUCHED_PATHS") {
+                Ok(value) => value
+                    .split(',')
+                    .map(str::trim)
+                    .filter(|entry| !entry.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect(),
+                Err(std::env::VarError::NotPresent) => Vec::new(),
+                Err(error) => return Err(error.into()),
+            },
         };
         meta_layer = meta_layer
             .with_empty_query_cache(empty_query_cache)
-            .with_untouched_upper_fast_path(untouched_upper_fast_path);
+            .with_untouched_upper_fast_path(untouched_upper_fast_path)
+            .with_packed_untouched_tracker(packed_untouched_tracker)
+            .with_packed_untouched_paths(packed_untouched_paths);
         let meta_layer = Arc::new(meta_layer);
         let packed = meta_layer.packed_reader_session().is_some();
         if packed {
@@ -2147,7 +2288,12 @@ where
                 return Err(anyhow::anyhow!("packed joint mount authority missing"));
             }
         }
-        meta_layer.initialize().await?;
+        let (init_res, (), ()) = tokio::join!(
+            meta_layer.initialize(),
+            block_store.warm_connection(),
+            warm_executable_text_pages(),
+        );
+        init_res?;
         let writeback_root = crate::workspace::cache_scope::writeback_root(
             &args.cache.cache_root,
             header.volume_id,
@@ -2161,7 +2307,7 @@ where
         session.as_ref().expect("mount session retained").initialize_packed_writeback_identity(&vfs_config).await?;
         let workspace_keep_cache = match std::env::var("BREWFS_WORKSPACE_KEEP_CACHE") {
             Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
-            Err(_) => !packed,
+            Err(_) => true,
         };
         let workspace_posix_acl = std::env::var("BREWFS_FUSE_POSIX_ACL")
             .ok()
@@ -2589,6 +2735,63 @@ async fn workspace_cmd(args: WorkspaceArgs) -> anyhow::Result<()> {
             .await
         }
         WorkspaceMetaBackendKind::Redis => {
+            if let WorkspaceCommand::InitPackedVolume {
+                ref manifest_key,
+                ref data_config,
+                ref owner,
+                shared_bucket,
+                ref batch_namespaces,
+            } = command
+                && !batch_namespaces.is_empty()
+            {
+                let (config, lower) =
+                    verify_packed_lower_for_init(manifest_key, data_config).await?;
+                let sem = Arc::new(tokio::sync::Semaphore::new(16));
+                let mut tasks = tokio::task::JoinSet::new();
+                for (index, ns) in batch_namespaces.iter().cloned().enumerate() {
+                    let sem = sem.clone();
+                    let meta_url = meta_url.clone();
+                    let config = config.clone();
+                    let lower = lower.clone();
+                    let owner = owner.clone();
+                    tasks.spawn(async move {
+                        let _permit = sem.acquire_owned().await?;
+                        let task_budget =
+                            crate::workspace::packed::snapshot::SnapshotMountBudget::from_env()?;
+                        let backend = RedisWorkspaceBackend::connect(&meta_url, &ns).await?;
+                        let catalog = Arc::new(
+                            KvWorkspaceStore::new(backend)
+                                .with_packed_reader_pin_budget(task_budget),
+                        );
+                        let ws = init_packed_volume_with_verified(
+                            catalog,
+                            &config,
+                            lower,
+                            owner,
+                            shared_bucket,
+                        )
+                        .await?;
+                        Ok::<_, anyhow::Error>((index, ns, ws))
+                    });
+                }
+                let mut results = Vec::with_capacity(batch_namespaces.len());
+                while let Some(joined) = tasks.join_next().await {
+                    results.push(joined??);
+                }
+                results.sort_by_key(|(index, _, _)| *index);
+                let out: Vec<_> = results
+                    .into_iter()
+                    .map(|(_, ns, ws)| {
+                        serde_json::json!({
+                            "namespace": ns,
+                            "workspace_id": ws.workspace_id,
+                            "workspace": ws,
+                        })
+                    })
+                    .collect();
+                print_json(&out)?;
+                return Ok(());
+            }
             let backend = RedisWorkspaceBackend::connect(&meta_url, &workspace_namespace).await?;
             let catalog = Arc::new(
                 KvWorkspaceStore::new(backend).with_packed_reader_pin_budget(packed_budget.clone()),
@@ -2647,31 +2850,19 @@ async fn workspace_cmd(args: WorkspaceArgs) -> anyhow::Result<()> {
     }
 }
 
-/// Create a workspace volume whose default workspace's sealed base is an
-/// authenticated packed lower. The manifest is opened and verified through
-/// the selected object store before any binding is written; the install lease
-/// is released afterwards so a normal mount can acquire the workspace.
 #[cfg(feature = "workspace")]
-async fn init_packed_volume<W>(
-    store: Arc<W>,
+async fn verify_packed_lower_for_init(
     manifest_key: &str,
     data_config: &std::path::Path,
-    owner: Option<String>,
-) -> anyhow::Result<crate::workspace::model::WorkspaceRecord>
-where
-    W: WorkspaceStore + 'static,
-{
-    use crate::workspace::catalog::{AcquireLease, HeadGuard, ReleaseLease};
-    use crate::workspace::ids::LeaseId;
-    use crate::workspace::model::BaseRevision;
+) -> anyhow::Result<(
+    MountConfig,
+    crate::workspace::publish::binding::VerifiedPackedLower,
+)> {
     use crate::workspace::packed::snapshot::{
         AuthenticatedSnapshot, SnapshotIndexReader, SnapshotObjectKind, SnapshotObjectRef,
     };
-    use crate::workspace::publish::binding::{InstallPackedLowerBinding, VerifiedPackedLower};
+    use crate::workspace::publish::binding::VerifiedPackedLower;
 
-    if store.load_volume_header().await?.is_some() {
-        anyhow::bail!("workspace volume is already initialized")
-    }
     let component = manifest_key.rsplit('/').next().unwrap_or_default();
     let digest: [u8; 32] = hex::decode(component)
         .ok()
@@ -2725,10 +2916,35 @@ where
             verify(create_s3_client(&config).await?, manifest_key, digest).await?
         }
     };
+    Ok((config, lower))
+}
 
+#[cfg(feature = "workspace")]
+async fn init_packed_volume_with_verified<W>(
+    store: Arc<W>,
+    config: &MountConfig,
+    lower: crate::workspace::publish::binding::VerifiedPackedLower,
+    owner: Option<String>,
+    shared_bucket: bool,
+) -> anyhow::Result<crate::workspace::model::WorkspaceRecord>
+where
+    W: WorkspaceStore + 'static,
+{
+    use crate::workspace::catalog::{AcquireLease, HeadGuard, ReleaseLease};
+    use crate::workspace::ids::LeaseId;
+    use crate::workspace::model::BaseRevision;
+    use crate::workspace::publish::binding::InstallPackedLowerBinding;
+
+    if store.load_volume_header().await?.is_some() {
+        anyhow::bail!("workspace volume is already initialized")
+    }
     store.initialize_workspace_schema().await?;
     let workspace_id = WorkspaceId::new();
-    let upper_bucket = workspace_bucket::create(&config, workspace_id).await?;
+    let upper_bucket = if shared_bucket {
+        None
+    } else {
+        workspace_bucket::create(config, workspace_id).await?
+    };
     let workspace = store
         .create_volume_root(CreateVolumeRoot {
             upper_bucket,
@@ -2741,6 +2957,18 @@ where
             owner_id: owner,
         })
         .await?;
+    if shared_bucket {
+        // Assign a random non-overlapping 2^26-slice partition (< 2^61 < i64::MAX)
+        // so independent namespaces sharing one lower S3 bucket never collide on
+        // `chunks-v2/<slice_id>/0` create-only uploads.
+        let random = uuid::Uuid::new_v4();
+        let bytes = random.as_bytes();
+        let raw = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let partition = ((raw & ((1u64 << 35) - 1)).max(1)) as i64;
+        store.seed_slice_allocator_floor(partition << 26).await?;
+    }
     let lease = store
         .acquire_lease(AcquireLease {
             workspace_id: workspace.workspace_id,
@@ -2792,6 +3020,28 @@ where
     Ok(store.load_workspace(workspace.workspace_id).await?)
 }
 
+/// Create a workspace volume whose default workspace's sealed base is an
+/// authenticated packed lower. The manifest is opened and verified through
+/// the selected object store before any binding is written; the install lease
+/// is released afterwards so a normal mount can acquire the workspace.
+#[cfg(feature = "workspace")]
+async fn init_packed_volume<W>(
+    store: Arc<W>,
+    manifest_key: &str,
+    data_config: &std::path::Path,
+    owner: Option<String>,
+    shared_bucket: bool,
+) -> anyhow::Result<crate::workspace::model::WorkspaceRecord>
+where
+    W: WorkspaceStore + 'static,
+{
+    if store.load_volume_header().await?.is_some() {
+        anyhow::bail!("workspace volume is already initialized")
+    }
+    let (config, lower) = verify_packed_lower_for_init(manifest_key, data_config).await?;
+    init_packed_volume_with_verified(store, &config, lower, owner, shared_bucket).await
+}
+
 #[cfg(feature = "workspace")]
 async fn workspace_cmd_with_catalog<W>(
     command: WorkspaceCommand,
@@ -2838,8 +3088,17 @@ where
             manifest_key,
             data_config,
             owner,
+            shared_bucket,
+            batch_namespaces,
         } => {
-            let workspace = init_packed_volume(store, &manifest_key, &data_config, owner).await?;
+            if !batch_namespaces.is_empty() {
+                anyhow::bail!(
+                    "--batch-namespace is currently supported only with --meta-backend redis"
+                );
+            }
+            let workspace =
+                init_packed_volume(store, &manifest_key, &data_config, owner, shared_bucket)
+                    .await?;
             print_json(&workspace)?;
         }
         #[cfg(feature = "native-packed-base")]
@@ -2854,6 +3113,7 @@ where
             revision,
             owner,
             data_config,
+            shared_bucket,
         } => {
             validate_workspace_header(&store).await?;
             let revision = match revision {
@@ -2871,7 +3131,8 @@ where
                     })?,
             };
             let mut created =
-                workspace_bucket::fork(store, revision, 1, owner, &data_config).await?;
+                workspace_bucket::fork(store, revision, 1, owner, &data_config, shared_bucket)
+                    .await?;
             print_json(&created.remove(0))?;
         }
         WorkspaceCommand::Fork {
@@ -2879,6 +3140,7 @@ where
             count,
             owner,
             data_config,
+            shared_bucket,
         } => {
             validate_workspace_header(&store).await?;
             if count == 0 {
@@ -2886,7 +3148,8 @@ where
             }
             let revision = source;
             let created =
-                workspace_bucket::fork(store, revision, count, owner, &data_config).await?;
+                workspace_bucket::fork(store, revision, count, owner, &data_config, shared_bucket)
+                    .await?;
             print_json(&created)?;
         }
         WorkspaceCommand::List => {

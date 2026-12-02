@@ -279,6 +279,30 @@ pub struct MountArgs {
     #[cfg_attr(not(feature = "workspace"), arg(skip))]
     pub workspace_operator_managed: bool,
 
+    /// Enable the untouched upper-layer fast path on lease-bound workspace mounts (default: true).
+    /// CLI and YAML override BREWFS_WORKSPACE_UNTOUCHED_UPPER_FAST_PATH.
+    #[cfg_attr(feature = "workspace", arg(long, value_name = "BOOL"))]
+    #[cfg_attr(not(feature = "workspace"), arg(skip))]
+    pub workspace_untouched_upper_fast_path: Option<bool>,
+
+    /// Enable per-directory / per-inode untouched upper tracking on packed-overlay
+    /// workspaces (default: true when untouched upper fast path is enabled).
+    /// CLI and YAML override BREWFS_WORKSPACE_PACKED_UNTOUCHED_TRACKER.
+    #[cfg_attr(feature = "workspace", arg(long, value_name = "BOOL"))]
+    #[cfg_attr(not(feature = "workspace"), arg(skip))]
+    pub workspace_packed_untouched_tracker: Option<bool>,
+
+    /// Restrict the packed-overlay untouched upper fast path to specific lower
+    /// path prefixes (comma-separated, e.g. `/dataset,/readonly`). Empty means
+    /// all untouched packed directories and files are eligible automatically.
+    /// CLI and YAML override BREWFS_WORKSPACE_PACKED_UNTOUCHED_PATHS.
+    #[cfg_attr(
+        feature = "workspace",
+        arg(long, value_name = "PATHS", value_delimiter = ',')
+    )]
+    #[cfg_attr(not(feature = "workspace"), arg(skip))]
+    pub workspace_packed_untouched_paths: Option<Vec<String>>,
+
     /// Directory to mount the filesystem.
     #[arg(value_name = "MOUNT_POINT")]
     pub mount_point: Option<PathBuf>,
@@ -534,6 +558,14 @@ pub enum WorkspaceCommand {
         data_config: PathBuf,
         #[arg(long)]
         owner: Option<String>,
+        /// Reuse the S3 bucket from `--data-config` (`upper_bucket = None`)
+        /// instead of creating a dedicated per-workspace upper bucket.
+        #[arg(long, default_value_t = false)]
+        shared_bucket: bool,
+        /// Initialize multiple namespaces concurrently in one process after
+        /// authenticating the packed manifest once (repeatable, Redis/TiKV).
+        #[arg(long = "batch-namespace")]
+        batch_namespaces: Vec<String>,
     },
     /// Add the explicit native workspace control header for an existing workspace
     /// catalog. This never rewrites the catalog header or migrates data.
@@ -549,6 +581,10 @@ pub enum WorkspaceCommand {
         revision: Option<crate::workspace::model::BaseRevision>,
         #[arg(long)]
         owner: Option<String>,
+        /// Reuse the shared lower S3 bucket for upper writes instead of creating
+        /// a dedicated per-workspace upper bucket (avoids N x CreateBucket latency).
+        #[arg(long, default_value_t = false)]
+        shared_bucket: bool,
     },
     /// Fork one or more workspace overlays from an exact immutable revision.
     /// A live workspace is never sealed to produce one.
@@ -561,6 +597,10 @@ pub enum WorkspaceCommand {
         count: usize,
         #[arg(long)]
         owner: Option<String>,
+        /// Reuse the shared lower S3 bucket for upper writes instead of creating
+        /// a dedicated per-workspace upper bucket (avoids N x CreateBucket latency).
+        #[arg(long, default_value_t = false)]
+        shared_bucket: bool,
     },
     /// List workspaces.
     List,
@@ -758,6 +798,9 @@ pub struct MountFileConfig {
     pub workspace_namespace: Option<String>,
     #[serde(default)]
     pub workspace_operator_managed: bool,
+    pub workspace_untouched_upper_fast_path: Option<bool>,
+    pub workspace_packed_untouched_tracker: Option<bool>,
+    pub workspace_packed_untouched_paths: Option<Vec<String>>,
     pub data: Option<DataFileConfig>,
     pub meta: Option<MetaFileConfig>,
     pub layout: Option<LayoutFileConfig>,
@@ -1124,6 +1167,7 @@ pub struct CacheFileConfig {
     pub dirty_slice_target_size: Option<u64>,
     pub dirty_slice_max_age_ms: Option<u64>,
     pub upload_concurrency: Option<usize>,
+    pub native_write_coalesce_window_ms: Option<u64>,
     pub prefetch_enabled: Option<bool>,
     pub prefetch_max_bytes: Option<u64>,
     pub prefetch_concurrency: Option<usize>,
@@ -1164,6 +1208,9 @@ pub struct MountConfig {
     pub packed_manifest_key: Option<String>,
     pub workspace_namespace: String,
     pub workspace_operator_managed: bool,
+    pub workspace_untouched_upper_fast_path: Option<bool>,
+    pub workspace_packed_untouched_tracker: Option<bool>,
+    pub workspace_packed_untouched_paths: Option<Vec<String>>,
     pub data_backend: DataBackendKind,
     pub data_dir: PathBuf,
     pub s3_bucket: Option<String>,
@@ -1537,6 +1584,15 @@ impl MountConfig {
                 .unwrap_or_else(|| "brewfs".to_string()),
             workspace_operator_managed: args.workspace_operator_managed
                 || file_cfg.workspace_operator_managed,
+            workspace_untouched_upper_fast_path: args
+                .workspace_untouched_upper_fast_path
+                .or(file_cfg.workspace_untouched_upper_fast_path),
+            workspace_packed_untouched_tracker: args
+                .workspace_packed_untouched_tracker
+                .or(file_cfg.workspace_packed_untouched_tracker),
+            workspace_packed_untouched_paths: args
+                .workspace_packed_untouched_paths
+                .or(file_cfg.workspace_packed_untouched_paths),
             data_backend,
             data_dir: args
                 .data_dir
@@ -1793,6 +1849,9 @@ impl CacheFileConfig {
         if let Some(upload_concurrency) = self.upload_concurrency {
             cache.upload_concurrency = upload_concurrency.max(1);
         }
+        if let Some(window) = self.native_write_coalesce_window_ms {
+            cache.native_write_coalesce_window_ms = window;
+        }
         if let Some(prefetch_enabled) = self.prefetch_enabled {
             cache.prefetch_enabled = prefetch_enabled;
         }
@@ -1973,6 +2032,9 @@ mod tests {
             packed_cache_bytes: None,
             workspace_namespace: None,
             workspace_operator_managed: false,
+            workspace_untouched_upper_fast_path: None,
+            workspace_packed_untouched_tracker: None,
+            workspace_packed_untouched_paths: None,
             mount_point,
             data_backend: None,
             data_dir: None,
@@ -2806,6 +2868,9 @@ mod tests {
             packed_cache_bytes: None,
             workspace_namespace: None,
             workspace_operator_managed: false,
+            workspace_untouched_upper_fast_path: None,
+            workspace_packed_untouched_tracker: None,
+            workspace_packed_untouched_paths: None,
             mount_point: Some(PathBuf::from("/mnt/slayer")),
             data_backend: None,
             data_dir: None,
@@ -2879,6 +2944,37 @@ mod tests {
         assert_eq!(args.workspace, Some(id));
     }
 
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn workspace_untouched_path_options_parse_from_cli_and_yaml() {
+        let id = uuid::Uuid::from_u128(88);
+        let cli = Cli::parse_from([
+            "brewfs",
+            "mount",
+            "/mnt/workspace",
+            "--volume-format",
+            "workspace",
+            "--workspace",
+            &id.to_string(),
+            "--workspace-untouched-upper-fast-path",
+            "true",
+            "--workspace-packed-untouched-tracker",
+            "false",
+            "--workspace-packed-untouched-paths",
+            "/dataset,/readonly",
+        ]);
+        let Command::Mount(args) = cli.cmd else {
+            panic!("expected mount command");
+        };
+        let cfg = MountConfig::from_sources(*args).unwrap();
+        assert_eq!(cfg.workspace_untouched_upper_fast_path, Some(true));
+        assert_eq!(cfg.workspace_packed_untouched_tracker, Some(false));
+        assert_eq!(
+            cfg.workspace_packed_untouched_paths,
+            Some(vec!["/dataset".to_string(), "/readonly".to_string()])
+        );
+    }
+
     #[test]
     fn mount_config_defaults_raise_s3_concurrency() {
         let config = MountConfig::from_sources(MountArgs {
@@ -2896,6 +2992,9 @@ mod tests {
             packed_cache_bytes: None,
             workspace_namespace: None,
             workspace_operator_managed: false,
+            workspace_untouched_upper_fast_path: None,
+            workspace_packed_untouched_tracker: None,
+            workspace_packed_untouched_paths: None,
             mount_point: Some(PathBuf::from("/mnt/slayer")),
             data_backend: None,
             data_dir: None,

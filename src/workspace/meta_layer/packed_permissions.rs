@@ -128,6 +128,17 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         inodes: Vec<i64>,
         dentry: Option<(i64, Vec<u8>)>,
     ) -> Result<PermissionSnapshot, MetaError> {
+        self.merged_packed_permission_snapshot_with_mode(lower, inodes, dentry, None)
+            .await
+    }
+
+    pub(super) async fn merged_packed_permission_snapshot_with_mode(
+        &self,
+        lower: &WorkspacePackedLower,
+        inodes: Vec<i64>,
+        dentry: Option<(i64, Vec<u8>)>,
+        per_entity_untouched_layers: Option<[LayerRecord; 2]>,
+    ) -> Result<PermissionSnapshot, MetaError> {
         let _permit = lower
             .budget
             .admit(&[(SnapshotBudgetPool::Metadata, FROZEN_SNAPSHOT_BYTES)])
@@ -138,7 +149,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         let query = PermissionSnapshotQuery {
             layer_ids: [guard.expected_head_layer_id, lower.binding.base_layer_id],
             inodes: inodes.clone(),
-            dentry,
+            dentry: dentry.clone(),
         };
         if [chain[0].layer_id, chain[1].layer_id] != query.layer_ids {
             return Err(workspace_to_meta(WorkspaceError::Fenced));
@@ -150,12 +161,18 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         }
         // One atomic native row read. Every mutation built on these layers
         // re-authenticates binding, head and lease in its CAS.
-        let mut used_untouched =
-            self.packed_upper_proven_root_only(&chain) && inodes.iter().all(|&ino| ino != 1);
+        let mut used_untouched = if let Some(ref layers) = per_entity_untouched_layers {
+            self.packed_permission_targets_upper_empty(layers, &inodes, dentry.as_ref())
+                .await
+        } else {
+            self.packed_upper_proven_root_only(&chain) && inodes.iter().all(|&ino| ino != 1)
+        };
         loop {
             let before = if used_untouched {
                 PermissionSnapshot {
-                    layers: [chain[0].clone(), chain[1].clone()],
+                    layers: per_entity_untouched_layers
+                        .clone()
+                        .unwrap_or_else(|| [chain[0].clone(), chain[1].clone()]),
                     inodes: Vec::new(),
                     xattrs: Vec::new(),
                     dentries: Vec::new(),
@@ -259,12 +276,41 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                     }
                 }
             }
-            if used_untouched && !self.packed_upper_proven_root_only(&chain) {
-                used_untouched = false;
-                continue;
+            if used_untouched {
+                let still_untouched = if let Some(ref layers) = per_entity_untouched_layers {
+                    self.packed_permission_targets_upper_empty(layers, &inodes, dentry.as_ref())
+                        .await
+                } else {
+                    self.packed_upper_proven_root_only(&chain)
+                };
+                if !still_untouched {
+                    used_untouched = false;
+                    continue;
+                }
             }
             return Ok(merged);
         }
+    }
+
+    async fn packed_permission_targets_upper_empty(
+        &self,
+        layers: &[LayerRecord],
+        inodes: &[i64],
+        dentry: Option<&(i64, Vec<u8>)>,
+    ) -> bool {
+        for &ino in inodes {
+            if !self.packed_inode_upper_empty(layers, ino).await
+                || !self.packed_xattr_upper_empty(layers, ino).await
+            {
+                return false;
+            }
+        }
+        if let Some((parent, _)) = dentry
+            && !self.packed_dir_upper_empty(layers, *parent).await
+        {
+            return false;
+        }
+        true
     }
 
     pub(super) async fn commit_versioned_mutation(
@@ -306,6 +352,12 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
     ) -> Result<super::super::catalog::MutationResult, WorkspaceError> {
         self.head_layer_touched
             .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.upper_touched.record_mutation(&request);
+        for inode in &request.inodes {
+            if inode.state == InodeState::Present && inode.nlink == 0 {
+                self.open_unlinked_inodes.insert(inode.ino);
+            }
+        }
         // Before and after: an uncertain/failed commit may still have
         // applied, and no concurrent read may cache pre-commit rows. Only
         // the keys this commit writes are dropped.
@@ -343,6 +395,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                 cache_commit.resolved();
             }
             Err(_) => {
+                self.upper_touched.poison();
                 self.local_head_progress.lock().unwrap().clear();
             }
         }

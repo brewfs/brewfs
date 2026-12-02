@@ -74,6 +74,11 @@ fn validate_reader_options(options: &PackedReaderLeaseOptions) -> Result<(), Wor
 #[async_trait]
 pub trait PackedReaderSession: Send + Sync {
     fn binding(&self) -> &PackedLowerBinding;
+    /// Highest inode number present in the immutable packed snapshot, if known.
+    /// Any inode strictly above this bound exists only in native upper layers.
+    fn highest_inode(&self) -> Option<i64> {
+        None
+    }
     fn mount_budget(&self) -> Arc<SnapshotMountBudget>;
     fn retain_request(&self) -> Result<PackedReaderRequestOwner, WorkspaceError>;
     /// True while local session admission is open and heartbeat has not fenced.
@@ -118,6 +123,7 @@ impl Drop for PackedReaderRequestOwner {
 pub struct KvPackedReaderSession<B> {
     store: Arc<KvWorkspaceStore<B>>,
     binding: PackedLowerBinding,
+    highest_inode: i64,
     budget: Arc<SnapshotMountBudget>,
     current: Arc<StdMutex<Arc<OwnedPackedReaderPin<PackedReaderPin>>>>,
     local: Arc<ReaderOwners>,
@@ -159,6 +165,7 @@ impl<B: WorkspaceKvBackend> KvPackedReaderSession<B> {
         Self::open_from_acquired(
             store,
             binding.binding,
+            binding.highest_inode,
             budget,
             options.ttl_ns,
             acquired,
@@ -241,6 +248,7 @@ impl<B: WorkspaceKvBackend> KvPackedReaderSession<B> {
         Self::open_from_acquired(
             store,
             binding.binding,
+            binding.highest_inode,
             budget,
             options.ttl_ns,
             acquired,
@@ -318,6 +326,7 @@ impl<B: WorkspaceKvBackend> KvPackedReaderSession<B> {
     async fn open_from_acquired(
         store: Arc<KvWorkspaceStore<B>>,
         binding: PackedLowerBinding,
+        highest_inode: i64,
         budget: Arc<SnapshotMountBudget>,
         ttl_ns: u64,
         acquired: OwnedPackedReaderPin<PackedReaderPin>,
@@ -328,6 +337,7 @@ impl<B: WorkspaceKvBackend> KvPackedReaderSession<B> {
         let session = Arc::new(Self {
             store,
             binding,
+            highest_inode,
             budget,
             current: Arc::new(StdMutex::new(pin)),
             local: Arc::new(ReaderOwners {
@@ -499,6 +509,9 @@ impl<B: WorkspaceKvBackend> PackedReaderSession for KvPackedReaderSession<B> {
             return Err(WorkspaceError::Fenced);
         }
         Ok(())
+    }
+    fn highest_inode(&self) -> Option<i64> {
+        Some(self.highest_inode)
     }
     fn is_accepting(&self) -> bool {
         let state = self.local.state.lock().unwrap();

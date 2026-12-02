@@ -566,13 +566,6 @@ where
                                 #[cfg(feature = "workspace")]
                                 if let Some(provider) = backend.workspace_read_plan() {
                                     if provider.supports_prepared_unified_read() {
-                                        let Ok(len) = usize::try_from(span.len) else {
-                                            return;
-                                        };
-                                        let Ok(_output_owner) = provider.reserve_read_output(len)
-                                        else {
-                                            return;
-                                        };
                                         let Ok(Some(prepared)) = provider
                                             .prepare_unified_read(
                                                 ino,
@@ -584,16 +577,15 @@ where
                                         else {
                                             return;
                                         };
-                                        let mut output = vec![0; len];
-                                        let _ = crate::chunk::read_plan::execute_unified_into(
+                                        let _ = crate::chunk::read_plan::warm_unified(
                                             prepared.fetcher.as_ref(),
                                             span.offset,
+                                            span.len,
                                             &prepared.plan,
-                                            &mut output,
                                         )
                                         .await;
-                                        // Retain prepared child and output owners through
-                                        // execution. Prefetch has no caller delivery credit.
+                                        // Retain prepared child owners through
+                                        // warming. Prefetch has no caller delivery credit.
                                         return;
                                     }
                                     let Ok(plan) = provider
@@ -7263,13 +7255,18 @@ where
         let handle = self
             .dir_handle(fh)
             .ok_or(VfsError::StaleNetworkFileHandle)?;
-        if let Some(source) = &handle.page_source
-            && source
+        let already_read = handle.has_been_read.swap(true, Ordering::AcqRel);
+        if let Some(source) = &handle.page_source {
+            if !already_read && source.is_locally_fresh_for_first_read() {
+                return Ok(());
+            }
+            if source
                 .revalidate_for_rewind()
                 .await
                 .map_err(|error| VfsError::from_meta(PathHint::none(), error))?
-        {
-            return Ok(());
+            {
+                return Ok(());
+            }
         }
         let memory_guard = self
             .meta_layer()

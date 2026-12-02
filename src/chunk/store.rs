@@ -69,6 +69,10 @@ pub trait BlockStore: Send + Sync {
         anyhow::bail!("block store does not support bucket selection")
     }
 
+    /// Best-effort mount-time connection warmup to avoid cold TCP/HTTP setup on
+    /// the first write/fsync or read after mount.
+    async fn warm_connection(&self) {}
+
     /// Write a new block without reading any existing data.
     ///
     /// All writes use copy-on-write semantics: every write targets a fresh
@@ -1477,6 +1481,13 @@ impl<B: ObjectBackend + Send + Sync + 'static> ObjectBlockStore<B> {
         let cache_key = Self::key_for(key);
         let object_key = Self::versioned_key_for(key);
         let total_len = chunks.iter().map(|c| c.len()).sum::<usize>();
+        let diagnostic = super::upload_diagnostic::BlockDiagnostic::for_key(
+            key.0,
+            key.1,
+            offset,
+            total_len as u64,
+        );
+        let prepare = diagnostic.map(|context| context.stage("backend_prepare"));
         if total_len == 0 {
             return Ok(0);
         }
@@ -1495,23 +1506,29 @@ impl<B: ObjectBackend + Send + Sync + 'static> ObjectBlockStore<B> {
         );
         let upload_len = prepared.chunks.iter().map(Bytes::len).sum::<usize>();
         self.bandwidth.acquire_upload(upload_len).await;
+        if let Some(prepare) = prepare {
+            prepare.finish(true);
+        }
         self.object_metrics
             .record_put_prepare(prepare_started.elapsed());
 
         let started = Instant::now();
-        if self.config.create_only_writes {
+        let put = diagnostic.map(|context| context.stage("object_put"));
+        let result = if self.config.create_only_writes {
             self.client
                 .put_object_create_only(&object_key, &prepared.chunks[0])
                 .await
-                .map_err(|e| {
-                    anyhow::anyhow!("create-only object put failed: {object_key}, {e:?}")
-                })?;
+                .map_err(|e| anyhow::anyhow!("create-only object put failed: {object_key}, {e:?}"))
         } else {
             self.client
                 .put_object_vectored(&object_key, prepared.chunks)
                 .await
-                .map_err(|e| anyhow::anyhow!("object store put failed: {object_key}, {e:?}"))?;
+                .map_err(|e| anyhow::anyhow!("object store put failed: {object_key}, {e:?}"))
+        };
+        if let Some(put) = put {
+            put.finish(result.is_ok());
         }
+        result?;
         self.object_metrics
             .record_put(upload_len as u64, started.elapsed());
         self.format_cache
@@ -1570,6 +1587,10 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
 
     fn set_data_bucket(&self, bucket: &str) -> anyhow::Result<()> {
         ObjectBlockStore::set_data_bucket(self, bucket)
+    }
+
+    async fn warm_connection(&self) {
+        self.client.warm_connection().await;
     }
 
     #[tracing::instrument(name = "ObjectBlockStore.write_fresh_vectored", level = "trace", skip(self, chunks), fields(key = ?key, offset, chunk_count = chunks.len()))]
@@ -1801,17 +1822,9 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
         require_complete_read(key, 0, len, copy_len)
     }
 
-    #[tracing::instrument(
-        name = "ObjectBlockStore.read_range",
-        level = "trace",
-        skip(self, buf),
-        fields(key = ?key, offset, len = buf.len(), read_len = tracing::field::Empty, strategy = tracing::field::Empty)
-    )]
     async fn read_range(&self, key: BlockKey, offset: u64, buf: &mut [u8]) -> anyhow::Result<()> {
         let len = buf.len();
         if len == 0 {
-            tracing::Span::current().record("strategy", "empty");
-            tracing::Span::current().record("read_len", 0);
             return Ok(());
         }
 
@@ -1834,8 +1847,6 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
                 .await
         {
             tracing::trace!(key = %key_str, len = read_len, "block_cache range HIT");
-            tracing::Span::current().record("strategy", "cache_range_hit");
-            tracing::Span::current().record("read_len", read_len);
             self.client
                 .read_event(ReadClass::NativePayload, ReadEvent::CacheHit);
             self.object_metrics.record_read_block_cache_hit();
@@ -1846,8 +1857,6 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
             let offset_usize = offset as usize;
             if cached.len().saturating_sub(offset_usize) >= len {
                 tracing::trace!(key = %key_str, len = cached.len(), "block_cache HIT");
-                tracing::Span::current().record("strategy", "cache_hit");
-                tracing::Span::current().record("read_len", len);
                 self.client
                     .read_event(ReadClass::NativePayload, ReadEvent::CacheHit);
                 self.object_metrics.record_read_block_cache_hit();

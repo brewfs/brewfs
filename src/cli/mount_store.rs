@@ -78,6 +78,13 @@ impl<S: BlockStore + Send + Sync> BlockStore for MountStore<S> {
         }
     }
 
+    async fn warm_connection(&self) {
+        match self {
+            Self::Standalone(store) => store.warm_connection().await,
+            Self::Operator(store) => store.warm_connection().await,
+        }
+    }
+
     async fn delete_range(&self, key: BlockKey, block_count: u64) -> anyhow::Result<()> {
         match self {
             Self::Standalone(store) => store.delete_range(key, block_count).await,

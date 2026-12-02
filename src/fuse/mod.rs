@@ -5205,6 +5205,8 @@ mod fuse_init_tests {
                 consistency: SnapshotSourceConsistency::BestEffortDetected,
                 hardlink_policy: SnapshotSourceHardlinkPolicy::VisibleLinks,
                 file_limits: SnapshotSourceFileLimits::default(),
+                pack_prefixes: Vec::new(),
+                pack_exclude_prefixes: Vec::new(),
             },
         )
         .await
@@ -5982,6 +5984,8 @@ mod fuse_init_tests {
                 consistency: SnapshotSourceConsistency::BestEffortDetected,
                 hardlink_policy: SnapshotSourceHardlinkPolicy::VisibleLinks,
                 file_limits: SnapshotSourceFileLimits::default(),
+                pack_prefixes: Vec::new(),
+                pack_exclude_prefixes: Vec::new(),
             },
         )
         .await

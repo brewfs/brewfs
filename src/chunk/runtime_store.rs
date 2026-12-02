@@ -60,6 +60,10 @@ impl<S: BlockStore + Send + Sync> BlockStore for RuntimeBlockStore<S> {
         self.inner.warm_range(key, offset, len).await
     }
 
+    async fn warm_connection(&self) {
+        self.inner.warm_connection().await;
+    }
+
     async fn delete_range(&self, _key: BlockKey, _block_count: u64) -> anyhow::Result<()> {
         anyhow::bail!("operator runtime does not hold object deletion authority")
     }

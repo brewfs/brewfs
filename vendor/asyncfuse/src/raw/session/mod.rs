@@ -709,6 +709,8 @@ pub struct Session<FS: Filesystem + Send + Sync + 'static> {
     inflight_notify: Arc<async_notify::Notify>,
     readonly_reply_tracker: Option<Arc<ReplyTracker>>,
     request_observer: Option<Arc<dyn crate::raw::RequestObserver>>,
+    #[cfg(target_os = "linux")]
+    direct_write_fd: Option<Arc<std::os::fd::OwnedFd>>,
 }
 
 fn kernel_writeback_permissions(default_permissions: bool, negotiated_flags: u32) -> bool {
@@ -775,6 +777,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             inflight_notify: Arc::new(async_notify::Notify::new()),
             readonly_reply_tracker: None,
             request_observer: None,
+            #[cfg(target_os = "linux")]
+            direct_write_fd: None,
         }
     }
 
@@ -915,6 +919,8 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
                 readonly_reply_tracker: self.readonly_reply_tracker.clone(),
                 request_observer: self.request_observer.clone(),
                 open_controller,
+                #[cfg(target_os = "linux")]
+                direct_write_fd: self.direct_write_fd.clone(),
             });
             let workers = Workers::new(self.worker_count, self.max_background, ctx, open_plan)
                 .map_err(IoError::from)?;
@@ -1738,6 +1744,25 @@ impl<FS: Filesystem + Send + Sync + 'static> Session<FS> {
             }
         };
         let workers_active = self.worker_count > 0 || fs.supports_read_cancellation();
+        #[cfg(target_os = "linux")]
+        if workers_active
+            && !fs.supports_read_cancellation()
+            && self.readonly_reply_tracker.is_none()
+        {
+            let raw_fd = fuse_connection.as_fd().as_raw_fd();
+            let mut st: libc::stat = unsafe { std::mem::zeroed() };
+            let is_chr = unsafe { libc::fstat(raw_fd, &mut st) } == 0
+                && (st.st_mode & libc::S_IFMT) == libc::S_IFCHR;
+            if is_chr {
+                let dup_fd = unsafe { libc::dup(raw_fd) };
+                if dup_fd >= 0 {
+                    use std::os::fd::FromRawFd;
+                    self.direct_write_fd = Some(Arc::new(unsafe {
+                        std::os::fd::OwnedFd::from_raw_fd(dup_fd)
+                    }));
+                }
+            }
+        }
         if workers_active {
             self.worker_count = self.worker_count.max(1);
             self.ensure_workers(fs.clone())?;

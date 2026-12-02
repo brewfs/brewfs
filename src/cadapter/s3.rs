@@ -176,6 +176,51 @@ mod gc_replay_tests {
             );
         }
     }
+
+    #[tokio::test]
+    async fn warm_connection_sends_head_bucket_and_is_non_fatal() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let seen_head = Arc::new(AtomicUsize::new(0));
+        let observed = seen_head.clone();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut request = Vec::new();
+            let mut byte = [0u8; 1];
+            while request.len() < 16384 && !request.ends_with(b"\r\n\r\n") {
+                if socket.read(&mut byte).await.unwrap() == 0 {
+                    break;
+                }
+                request.push(byte[0]);
+            }
+            if request.starts_with(b"HEAD ") {
+                observed.fetch_add(1, Ordering::SeqCst);
+            }
+            socket
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n",
+                )
+                .await
+                .unwrap();
+        });
+        let backend = S3Backend::with_static_credentials(
+            S3Config {
+                bucket: "warm-test".into(),
+                region: Some("us-east-1".into()),
+                endpoint: Some(format!("http://{address}")),
+                force_path_style: true,
+                max_retries: 1,
+                ..Default::default()
+            },
+            "test-key".into(),
+            "test-secret".into(),
+        )
+        .await
+        .unwrap();
+        backend.warm_connection().await;
+        server.await.unwrap();
+        assert_eq!(seen_head.load(Ordering::SeqCst), 1);
+    }
 }
 
 #[allow(dead_code)]
@@ -797,11 +842,19 @@ impl S3Backend {
                 request = request.content_md5(sum.clone());
             }
 
+            let send = crate::chunk::upload_diagnostic::BlockDiagnostic::for_object_key(
+                key,
+                total_size as u64,
+            )
+            .map(|context| context.with_attempt(attempt).stage("s3_send"));
             let result = if self.config.disable_payload_checksum {
                 request.customize().disable_payload_signing().send().await
             } else {
                 request.send().await
             };
+            if let Some(send) = send {
+                send.finish(result.is_ok());
+            }
 
             match result {
                 Ok(_) => return Ok(()),
@@ -1190,6 +1243,19 @@ impl ObjectBackend for S3Backend {
             .write()
             .expect("S3 bucket lock is not poisoned") = bucket.to_owned();
         Ok(())
+    }
+
+    async fn warm_connection(&self) {
+        let bucket = self.bucket_name();
+        if bucket.is_empty() {
+            return;
+        }
+        match self.client.head_bucket().bucket(&bucket).send().await {
+            Ok(_) => tracing::debug!(bucket = %bucket, "s3 connection warmup succeeded"),
+            Err(error) => {
+                tracing::debug!(bucket = %bucket, error = %error, "s3 connection warmup failed (non-fatal)")
+            }
+        }
     }
 
     #[cfg(feature = "rustfs-ec-block-size-hint")]

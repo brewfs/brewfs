@@ -378,12 +378,105 @@ impl AsRef<[u8]> for OwnedResponseBody {
     }
 }
 
+#[cfg(target_os = "linux")]
+enum DirectWriteOutcome {
+    Written(Option<i32>),
+    KernelForgot,
+    Fallback,
+}
+
+#[cfg(target_os = "linux")]
+fn try_write_fuse_reply_direct(
+    fd: std::os::fd::RawFd,
+    data: &FuseData,
+    need_header_info: bool,
+) -> DirectWriteOutcome {
+    use crate::raw::abi::FUSE_OUT_HEADER_SIZE;
+    use futures_util::future::Either;
+    let (head_slice, body_slice): (&[u8], Option<&[u8]>) = match data {
+        Either::Left(packet) => (packet.as_slice(), None),
+        Either::Right((header, body)) => {
+            if header.is_empty() {
+                (body.as_ref(), None)
+            } else if body.is_empty() {
+                (header.as_slice(), None)
+            } else {
+                (header.as_slice(), Some(body.as_ref()))
+            }
+        }
+    };
+    let extend_len = body_slice.map_or(0, <[u8]>::len);
+    let Some(actual_len) = head_slice.len().checked_add(extend_len) else {
+        return DirectWriteOutcome::Fallback;
+    };
+    if actual_len == 0 {
+        return DirectWriteOutcome::Fallback;
+    }
+    let mut patched_head = None;
+    if head_slice.len() >= FUSE_OUT_HEADER_SIZE {
+        let declared =
+            u32::from_le_bytes([head_slice[0], head_slice[1], head_slice[2], head_slice[3]])
+                as usize;
+        if declared != actual_len {
+            let mut copy = head_slice.to_vec();
+            copy[0..4].copy_from_slice(&(actual_len as u32).to_le_bytes());
+            patched_head = Some(copy);
+        }
+    }
+    let head = patched_head.as_deref().unwrap_or(head_slice);
+    let reply_error = if need_header_info {
+        super::reply_tracker::wire_header(head, body_slice)
+            .ok()
+            .map(|(_, error, _)| error)
+    } else {
+        None
+    };
+    loop {
+        let written = match body_slice {
+            None => {
+                let iov = [libc::iovec {
+                    iov_base: head.as_ptr() as *mut libc::c_void,
+                    iov_len: head.len(),
+                }];
+                unsafe { libc::writev(fd, iov.as_ptr(), 1) }
+            }
+            Some(body) => {
+                let iov = [
+                    libc::iovec {
+                        iov_base: head.as_ptr() as *mut libc::c_void,
+                        iov_len: head.len(),
+                    },
+                    libc::iovec {
+                        iov_base: body.as_ptr() as *mut libc::c_void,
+                        iov_len: body.len(),
+                    },
+                ];
+                unsafe { libc::writev(fd, iov.as_ptr(), 2) }
+            }
+        };
+        if written >= 0 {
+            if written as usize == actual_len {
+                return DirectWriteOutcome::Written(reply_error);
+            }
+            return DirectWriteOutcome::Fallback;
+        }
+        let err = std::io::Error::last_os_error();
+        match err.raw_os_error() {
+            Some(libc::EINTR) => continue,
+            Some(libc::ENOENT) => return DirectWriteOutcome::KernelForgot,
+            _ => return DirectWriteOutcome::Fallback,
+        }
+    }
+}
+
 pub(crate) struct ResponseSender<'a> {
     sender: &'a UnboundedSender<FuseData>,
     guard: Option<crate::raw::reply::ReplyMemoryGuard>,
     tracker: Option<&'a Arc<ReplyTracker>>,
     observer: Option<&'a Arc<dyn crate::raw::RequestObserver>>,
     controller: &'a super::owned_open_queue::ControllerHandle,
+    #[cfg(target_os = "linux")]
+    direct_write_fd: Option<&'a std::os::fd::OwnedFd>,
     unique: u64,
 }
 impl ResponseSender<'_> {
@@ -420,6 +513,31 @@ impl ResponseSender<'_> {
         // observer must retain the first boundary.
         if let Some(observer) = self.observer {
             observer.request_handler_completed(self.unique);
+        }
+        // Mutable Linux /dev/fuse mounts can deliver the reply synchronously
+        // via writev(2), avoiding the reply task channel and io_uring write
+        // thread wakeup on every FUSE operation. Readonly tracked sessions
+        // keep the dedicated reply pump path intact.
+        #[cfg(target_os = "linux")]
+        if self.tracker.is_none() {
+            if let Some(fd) = self.direct_write_fd {
+                use std::os::fd::AsRawFd;
+                match try_write_fuse_reply_direct(fd.as_raw_fd(), &data, self.observer.is_some()) {
+                    DirectWriteOutcome::Written(reply_error) => {
+                        if let (Some(observer), Some(error)) = (self.observer, reply_error) {
+                            observer.request_reply_submitted_result(self.unique, error);
+                        }
+                        return Ok(());
+                    }
+                    DirectWriteOutcome::KernelForgot => {
+                        if let Some(observer) = self.observer {
+                            observer.request_cancelled(self.unique);
+                        }
+                        return Ok(());
+                    }
+                    DirectWriteOutcome::Fallback => {}
+                }
+            }
         }
         let result = self.sender.unbounded_send(data);
         if result.is_err() {
@@ -471,6 +589,8 @@ pub(crate) struct DispatchCtx<FS: Filesystem + Send + Sync + 'static> {
     pub(crate) readonly_reply_tracker: Option<Arc<ReplyTracker>>,
     pub(crate) request_observer: Option<Arc<dyn crate::raw::RequestObserver>>,
     pub(crate) open_controller: super::owned_open_queue::ControllerHandle,
+    #[cfg(target_os = "linux")]
+    pub(crate) direct_write_fd: Option<Arc<std::os::fd::OwnedFd>>,
 }
 
 impl<FS: Filesystem + Send + Sync + 'static> DispatchCtx<FS> {
@@ -482,6 +602,8 @@ impl<FS: Filesystem + Send + Sync + 'static> DispatchCtx<FS> {
             tracker: self.readonly_reply_tracker.as_ref(),
             observer: self.request_observer.as_ref(),
             controller: &self.open_controller,
+            #[cfg(target_os = "linux")]
+            direct_write_fd: self.direct_write_fd.as_deref(),
             unique,
         }
     }
@@ -604,8 +726,27 @@ impl<FS: Filesystem + Send + Sync + 'static> Workers<FS> {
                 let mut owned = FuturesUnordered::<BoxFuture<'static, ()>>::new();
                 while let Some(item) = next_ordinary_work_item(&mut rx, &mut owned).await {
                     let ctx = ctx_clone.clone();
-                    // Preserve the mutable cache-hit inline fast path.
-                    if item.opcode == fuse_opcode::FUSE_READ as u32 {
+                    // Preserve the mutable cache-hit inline fast path across
+                    // read and hot metadata/handle ops when multiple workers
+                    // are active; single-worker mode keeps spawned isolation.
+                    let inline_fast = item.opcode == fuse_opcode::FUSE_READ as u32
+                        || (worker_count > 1
+                            && matches!(
+                                fuse_opcode::try_from(item.opcode),
+                                Ok(fuse_opcode::FUSE_LOOKUP
+                                    | fuse_opcode::FUSE_GETATTR
+                                    | fuse_opcode::FUSE_OPEN
+                                    | fuse_opcode::FUSE_GETXATTR
+                                    | fuse_opcode::FUSE_ACCESS
+                                    | fuse_opcode::FUSE_STATFS
+                                    | fuse_opcode::FUSE_READLINK)
+                            ))
+                        || (worker_count >= 4
+                            && matches!(
+                                fuse_opcode::try_from(item.opcode),
+                                Ok(fuse_opcode::FUSE_FLUSH | fuse_opcode::FUSE_RELEASE)
+                            ));
+                    if inline_fast {
                         process_work_item(&ctx, idx, item).await;
                     } else {
                         let child = task::spawn(async move {

@@ -64,6 +64,61 @@ pub struct SnapshotSourceNamespaceOptions {
     pub consistency: SnapshotSourceConsistency,
     pub hardlink_policy: SnapshotSourceHardlinkPolicy,
     pub file_limits: SnapshotSourceFileLimits,
+    /// Optional normalized relative path prefixes to include (plus their
+    /// ancestor directories). Empty means include the entire source tree.
+    pub pack_prefixes: Vec<Vec<u8>>,
+    /// Optional normalized relative path prefixes to exclude from packing.
+    pub pack_exclude_prefixes: Vec<Vec<u8>>,
+}
+
+impl SnapshotSourceNamespaceOptions {
+    /// Normalize a user-supplied subtree prefix (e.g. `"/_bg_repo_100k/"`)
+    /// into a canonical relative byte prefix (`b"_bg_repo_100k"`).
+    pub fn normalize_relative_prefix(raw: &str) -> PackedResult<Vec<u8>> {
+        let trimmed = raw.trim().trim_matches('/');
+        if trimmed.contains('\0') {
+            return Err(invalid("prefix contains NUL byte"));
+        }
+        for comp in trimmed.split('/').filter(|part| !part.is_empty()) {
+            if comp == "." || comp == ".." {
+                return Err(invalid("prefix must not contain '.' or '..'"));
+            }
+        }
+        let normalized = trimmed
+            .split('/')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>()
+            .join("/");
+        Ok(normalized.into_bytes())
+    }
+
+    fn path_matches_prefix(path: &[u8], prefix: &[u8]) -> bool {
+        if prefix.is_empty() {
+            return true;
+        }
+        path == prefix
+            || (path.len() > prefix.len() && path.starts_with(prefix) && path[prefix.len()] == b'/')
+    }
+
+    /// True if relative `path` (without leading `/`) should be included in the
+    /// packed snapshot inventory (including ancestor directories leading down
+    /// to an explicitly requested `--pack-prefix`).
+    pub fn should_include_path(&self, path: &[u8]) -> bool {
+        if self
+            .pack_exclude_prefixes
+            .iter()
+            .any(|exc| Self::path_matches_prefix(path, exc))
+        {
+            return false;
+        }
+        if self.pack_prefixes.is_empty() {
+            return true;
+        }
+        self.pack_prefixes.iter().any(|inc| {
+            Self::path_matches_prefix(path, inc)
+                || (inc.len() > path.len() && inc.starts_with(path) && inc[path.len()] == b'/')
+        })
+    }
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize)]
@@ -538,6 +593,9 @@ impl SnapshotSourceNamespaceInventory {
                     return Err(PackedWireError::LimitExceeded(
                         "source relative path exceeds 64KiB budget".into(),
                     ));
+                }
+                if !self.options.should_include_path(&path) {
+                    continue;
                 }
                 let entry = self.root.entry(path.clone())?;
                 let node = blocking(move || capture_node(&entry)).await?;
@@ -1220,7 +1278,35 @@ mod tests {
             consistency: SnapshotSourceConsistency::BestEffortDetected,
             hardlink_policy: policy,
             file_limits: SnapshotSourceFileLimits::default(),
+            pack_prefixes: Vec::new(),
+            pack_exclude_prefixes: Vec::new(),
         }
+    }
+
+    #[test]
+    fn subtree_prefix_filtering_respects_boundaries_and_ancestors() {
+        let mut opts = inventory_options(SnapshotSourceHardlinkPolicy::VisibleLinks);
+        opts.pack_prefixes = vec![
+            SnapshotSourceNamespaceOptions::normalize_relative_prefix("/_bg_repo_100k/").unwrap(),
+            SnapshotSourceNamespaceOptions::normalize_relative_prefix("a/b/c").unwrap(),
+        ];
+        opts.pack_exclude_prefixes = vec![
+            SnapshotSourceNamespaceOptions::normalize_relative_prefix("/traces").unwrap(),
+            SnapshotSourceNamespaceOptions::normalize_relative_prefix("/_bg_repo_100k/skip")
+                .unwrap(),
+        ];
+        assert!(opts.should_include_path(b"_bg_repo_100k"));
+        assert!(opts.should_include_path(b"_bg_repo_100k/dir0/f0"));
+        assert!(!opts.should_include_path(b"_bg_repo_100k/skip"));
+        assert!(!opts.should_include_path(b"_bg_repo_100k/skip/file"));
+        assert!(opts.should_include_path(b"_bg_repo_100k/skip_not_excluded"));
+        assert!(opts.should_include_path(b"a"));
+        assert!(opts.should_include_path(b"a/b"));
+        assert!(opts.should_include_path(b"a/b/c/file"));
+        assert!(!opts.should_include_path(b"a/other"));
+        assert!(!opts.should_include_path(b"traces"));
+        assert!(!opts.should_include_path(b"traces/sklearn"));
+        assert!(!opts.should_include_path(b"unrelated"));
     }
     async fn inventory(source: &Path, temporary: &Path) -> SnapshotSourceNamespaceInventory {
         SnapshotSourceNamespaceInventory::capture(

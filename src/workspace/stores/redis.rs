@@ -262,11 +262,43 @@ struct RedisOperatorAdminIdentity {
     runtime_principal: String,
 }
 
+static CAS_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(CAS_LUA));
+static BOUNDED_TIMED_GET_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(BOUNDED_TIMED_GET_LUA));
+static BOUNDED_PREFIX_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(BOUNDED_PREFIX_LUA));
+static SMALL_EXTENT_SNAPSHOT_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(include_str!("small_extent_snapshot.lua")));
+static NATIVE_LOOKUP_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(include_str!("native_lookup.lua")));
+
 impl RedisWorkspaceBackend {
     pub async fn connect(url: &str, namespace: &str) -> Result<Self, WorkspaceError> {
         let backend = Self::connect_read_only(url, namespace).await?;
         backend.ensure_key_index().await?;
+        backend.preload_scripts().await;
         Ok(backend)
+    }
+
+    /// Best-effort pipelined `SCRIPT LOAD` at mount startup so the first
+    /// metadata lookup/commit executes via warm `EVALSHA` without `NOSCRIPT`
+    /// fallback round trips.
+    async fn preload_scripts(&self) {
+        let mut pipe = redis::pipe();
+        for lua in [
+            CAS_LUA,
+            BOUNDED_TIMED_GET_LUA,
+            BOUNDED_PREFIX_LUA,
+            include_str!("small_extent_snapshot.lua"),
+            include_str!("native_lookup.lua"),
+        ] {
+            pipe.cmd("SCRIPT").arg("LOAD").arg(lua).ignore();
+        }
+        let mut connection = self.connection.clone();
+        if let Err(error) = pipe.query_async::<()>(&mut connection).await {
+            tracing::debug!(error = %error, "redis workspace script preload skipped (non-fatal)");
+        }
     }
 
     /// Connect without creating or migrating any namespace keys. Manager uses
@@ -422,8 +454,7 @@ impl RedisWorkspaceBackend {
         optional: bool,
     ) -> Result<Option<(Vec<Option<Vec<u8>>>, i64)>, WorkspaceError> {
         limits.validate_keys(keys)?;
-        let script = redis::Script::new(BOUNDED_TIMED_GET_LUA);
-        let mut invocation = script.prepare_invoke();
+        let mut invocation = BOUNDED_TIMED_GET_SCRIPT.prepare_invoke();
         for key in keys {
             invocation.key(self.scoped(key));
         }
@@ -490,7 +521,7 @@ impl RedisWorkspaceBackend {
         let mut connection = self.connection.clone();
         // ZRANGEBYLEX seeks strictly past the last logical key. The script
         // applies row and stored-byte limits before its first GET/RESP value.
-        let pairs: Vec<(Vec<u8>, Vec<u8>)> = redis::Script::new(BOUNDED_PREFIX_LUA)
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = BOUNDED_PREFIX_SCRIPT
             .key(self.scoped(KEY_INDEX))
             .arg(minimum)
             .arg(maximum)
@@ -537,8 +568,7 @@ impl RedisWorkspaceBackend {
         before_ns: Option<i64>,
         empty_namespace: bool,
     ) -> Result<bool, WorkspaceError> {
-        let script = redis::Script::new(CAS_LUA);
-        let mut invocation = script.prepare_invoke();
+        let mut invocation = CAS_SCRIPT.prepare_invoke();
         for check in checks {
             invocation.key(self.scoped(&check.key));
         }
@@ -749,10 +779,7 @@ impl WorkspaceKvBackend for RedisWorkspaceBackend {
         {
             return Ok(None);
         }
-        const LUA: &str = include_str!("small_extent_snapshot.lua");
-        static SCRIPT: std::sync::LazyLock<redis::Script> =
-            std::sync::LazyLock::new(|| redis::Script::new(LUA));
-        let mut request = SCRIPT.prepare_invoke();
+        let mut request = SMALL_EXTENT_SNAPSHOT_SCRIPT.prepare_invoke();
         request.key(self.scoped(KEY_INDEX));
         for key in generations {
             request.key(self.scoped(key));
@@ -808,9 +835,7 @@ impl WorkspaceKvBackend for RedisWorkspaceBackend {
         &self,
         keys: &super::kv_backend::NativeLookupKeys,
     ) -> Result<Option<super::kv_backend::NativeLookupValues>, WorkspaceError> {
-        static SCRIPT: std::sync::LazyLock<redis::Script> =
-            std::sync::LazyLock::new(|| redis::Script::new(include_str!("native_lookup.lua")));
-        let mut request = SCRIPT.prepare_invoke();
+        let mut request = NATIVE_LOOKUP_SCRIPT.prepare_invoke();
         for key in keys.dentries.iter().chain(&keys.layers) {
             request.key(self.scoped(key));
         }

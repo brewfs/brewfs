@@ -37,6 +37,12 @@ struct Args {
     /// Preserve snapshot-visible nlink, or refuse any alias outside this tree.
     #[arg(long, value_parser = ["visible-links", "reject-external"], requires = "source_directory")]
     source_hardlink_policy: Option<String>,
+    /// Only pack subtrees matching these relative path prefixes (repeatable).
+    #[arg(long = "pack-prefix", requires = "source_directory")]
+    pack_prefix: Vec<String>,
+    /// Exclude subtrees matching these relative path prefixes (repeatable).
+    #[arg(long = "pack-exclude-prefix", requires = "source_directory")]
+    pack_exclude_prefix: Vec<String>,
     /// Current v3 contract: wire 005 with PM11/IP06 counted directory routing.
     #[arg(long,hide=true,default_value_t=5,value_parser=clap::value_parser!(u8).range(5..=5))]
     wire_version: u8,
@@ -501,6 +507,16 @@ async fn build_snapshot_fixture<B: ObjectBackend + Clone + Send + Sync + 'static
                 Some("snapshot-backed") => SnapshotSourceConsistency::SnapshotBacked,
                 _ => bail!("source-directory requires an explicit source-consistency"),
             };
+            let pack_prefixes = args
+                .pack_prefix
+                .iter()
+                .map(|raw| SnapshotSourceNamespaceOptions::normalize_relative_prefix(raw))
+                .collect::<Result<Vec<_>, _>>()?;
+            let pack_exclude_prefixes = args
+                .pack_exclude_prefix
+                .iter()
+                .map(|raw| SnapshotSourceNamespaceOptions::normalize_relative_prefix(raw))
+                .collect::<Result<Vec<_>, _>>()?;
             let inventory = SnapshotSourceNamespaceInventory::capture(
                 source,
                 &std::env::temp_dir(),
@@ -509,6 +525,8 @@ async fn build_snapshot_fixture<B: ObjectBackend + Clone + Send + Sync + 'static
                     consistency,
                     hardlink_policy: policy,
                     file_limits: SnapshotSourceFileLimits::default(),
+                    pack_prefixes,
+                    pack_exclude_prefixes,
                 },
             )
             .await?;

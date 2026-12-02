@@ -404,7 +404,7 @@ pub struct KvWorkspaceStore<B> {
     native_auxiliary_budget:
         std::sync::OnceLock<Arc<crate::workspace::packed::snapshot::SnapshotMountBudget>>,
     slice_ids: IdBlock,
-    bucket_slice_ids: dashmap::DashMap<WorkspaceId, (String, Arc<IdBlock>)>,
+    bucket_slice_ids: dashmap::DashMap<WorkspaceId, Option<(String, Arc<IdBlock>)>>,
     inode_ids: IdBlock,
     /// Opt-in: a mounted runtime store reserves inode IDs in blocks. Admin,
     /// publication and test stores keep dense one-at-a-time allocation.
@@ -2601,6 +2601,61 @@ where
             .filter(|record| record.layer_id == head)
     }
 
+    fn peek_committed_head(&self, head: LayerId) -> Option<LayerRecord> {
+        self.committed_head
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|record| record.layer_id == head)
+            .cloned()
+    }
+
+    async fn sealed_layer_packed_range_untouched(
+        &self,
+        layer_id: LayerId,
+        highest_packed_inode: i64,
+    ) -> Result<bool, WorkspaceError> {
+        if highest_packed_inode < 2 {
+            return Ok(true);
+        }
+        let layer = self.load_layer(layer_id).await?;
+        if layer.state != LayerState::Sealed || layer.parent_layer_id.is_some() {
+            return Ok(false);
+        }
+        let lo_suffix = format!("{}~", ino_component(1));
+        let hi_suffix = format!("{}~", ino_component(highest_packed_inode));
+        let limits = super::kv_backend::KvReadLimits {
+            max_records: 1,
+            max_key_bytes: 1024,
+            max_value_bytes: 128 << 10,
+            max_total_bytes: 160 << 10,
+            max_response_bytes: 192 << 10,
+            max_data_requests: 2,
+        };
+        for prefix in [
+            inode_layer_prefix(layer_id),
+            dentry_layer_prefix(layer_id),
+            xattr_layer_prefix(layer_id),
+            acl_layer_prefix(layer_id),
+            extent_layer_prefix(layer_id),
+        ] {
+            let mut after = prefix.clone();
+            after.extend_from_slice(lo_suffix.as_bytes());
+            let mut upper = prefix.clone();
+            upper.extend_from_slice(hi_suffix.as_bytes());
+            let entries = self
+                .backend
+                .scan_prefix_page_with_byte_limits(&prefix, Some(&after), limits)
+                .await?;
+            if let Some(first) = entries.first()
+                && first.key <= upper
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     async fn validate_inode_read_fence(
         &self,
         guard: HeadGuard,
@@ -3305,12 +3360,18 @@ where
         if name != "slice" {
             return self.allocate_id(name).await;
         }
-        if let Some(id) = self
-            .bucket_slice_ids
-            .get(&workspace_id)
-            .and_then(|entry| entry.value().1.take())
-        {
-            return Ok(id);
+        if let Some(entry) = self.bucket_slice_ids.get(&workspace_id) {
+            match entry.value() {
+                Some((_, ids)) => {
+                    if let Some(id) = ids.take() {
+                        return Ok(id);
+                    }
+                }
+                None => {
+                    drop(entry);
+                    return self.allocate_id(name).await;
+                }
+            }
         }
         // Share admission with legacy slice refills, including the initial
         // workspace lookup. Recheck the cache/range after waiting: a peer may
@@ -3321,17 +3382,23 @@ where
             .get(&workspace_id)
             .map(|entry| entry.clone());
         let (bucket, ids) = match cached {
-            Some(cached) => cached,
+            Some(Some(cached)) => cached,
+            Some(None) => {
+                drop(_refill);
+                return self.allocate_id(name).await;
+            }
             None => {
                 let workspace = self.load_workspace(workspace_id).await?;
                 let Some(bucket) = workspace.upper_bucket else {
+                    self.bucket_slice_ids.entry(workspace_id).or_insert(None);
                     drop(_refill);
                     return self.allocate_id(name).await;
                 };
                 self.bucket_slice_ids
                     .entry(workspace_id)
-                    .or_insert_with(|| (bucket, Arc::new(IdBlock::default())))
+                    .or_insert_with(|| Some((bucket, Arc::new(IdBlock::default()))))
                     .clone()
+                    .expect("just inserted Some upper bucket")
             }
         };
         if let Some(id) = ids.take() {
@@ -3342,6 +3409,33 @@ where
             .await?;
         ids.refill(first + 1, SLICE_ID_BLOCK - 1);
         Ok(first)
+    }
+
+    async fn seed_slice_allocator_floor(&self, floor: i64) -> Result<(), WorkspaceError> {
+        if floor <= 1 {
+            return Ok(());
+        }
+        let key = hot_allocator_key("slice");
+        for _ in 0..CAS_MAX_RETRIES {
+            let (raw, value) = self.load_hot::<i64>(key.clone()).await?;
+            let current = value.unwrap_or(1);
+            if current >= floor {
+                return Ok(());
+            }
+            let writes = [put(key.clone(), &floor)?];
+            let checks = [KvCheck {
+                key: key.clone(),
+                expected: raw,
+            }];
+            let packet = self
+                .prepare_topology_envelope(checks.to_vec(), writes.to_vec(), None)
+                .await?;
+            if self.commit_prepared_topology_packet(&packet).await? {
+                return Ok(());
+            }
+            tokio::task::yield_now().await;
+        }
+        Err(WorkspaceError::Busy)
     }
 
     async fn create_volume_root(

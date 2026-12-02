@@ -620,6 +620,17 @@ fn validate_source(source: &ReadSource, logical_len: u64) -> Result<(), ReadPlan
 pub trait UnifiedReadSourceFetcher: Send + Sync {
     async fn read_source(&self, source: &ReadSource, output: &mut [u8]) -> anyhow::Result<()>;
 
+    /// Populate caches for a read source without delivering bytes to a caller.
+    /// Fetchers backed by a block store override this to call `warm_range`
+    /// directly and avoid allocating a scratch output buffer.
+    async fn warm_source(&self, source: &ReadSource, len: usize) -> anyhow::Result<()> {
+        if matches!(source, ReadSource::Hole | ReadSource::PackedInline { .. }) || len == 0 {
+            return Ok(());
+        }
+        let mut scratch = vec![0; len];
+        self.read_source(source, &mut scratch).await
+    }
+
     async fn ensure_generation(&self, _generation: ReadGeneration) -> anyhow::Result<()> {
         Ok(())
     }
@@ -676,6 +687,39 @@ pub async fn execute_unified_into<F: UnifiedReadSourceFetcher + ?Sized>(
             .ok_or_else(|| ReadPlanError::Invalid("output range overflows".into()))?;
         fetcher
             .read_source(&segment.source, &mut output[output_start..output_end])
+            .await
+            .map_err(ReadPlanError::from_source)?;
+    }
+    fetcher
+        .ensure_generation(plan.generation)
+        .await
+        .map_err(ReadPlanError::from_source)?;
+    Ok(())
+}
+
+/// Populate caches for a unified plan without allocating a full delivery buffer.
+pub async fn warm_unified<F: UnifiedReadSourceFetcher + ?Sized>(
+    fetcher: &F,
+    requested_offset: u64,
+    requested_len: u64,
+    plan: &UnifiedReadPlan,
+) -> Result<(), ReadPlanError> {
+    plan.validate(requested_offset, requested_len)?;
+    fetcher
+        .ensure_generation(plan.generation)
+        .await
+        .map_err(ReadPlanError::from_source)?;
+    for segment in &plan.segments {
+        if matches!(
+            &segment.source,
+            ReadSource::Hole | ReadSource::PackedInline { .. }
+        ) {
+            continue;
+        }
+        let seg_len = usize::try_from(segment.length)
+            .map_err(|_| ReadPlanError::Invalid("segment length exceeds usize".into()))?;
+        fetcher
+            .warm_source(&segment.source, seg_len)
             .await
             .map_err(ReadPlanError::from_source)?;
     }
@@ -933,6 +977,40 @@ pub async fn execute_into<B: BlockStore + Sync>(
     let requested_len = u64::try_from(output.len())
         .map_err(|_| ReadPlanError::Invalid("output length exceeds u64".into()))?;
     plan.validate(requested_offset, requested_len)?;
+
+    // Fast path for the common single-segment, single-block read (e.g., 4 KiB
+    // random reads): avoids zeroing pass and FuturesUnordered allocation.
+    if let [
+        ReadPlanSegment::Data {
+            logical_offset,
+            length,
+            slice_id,
+            slice_offset,
+        },
+    ] = plan.segments.as_slice()
+        && *logical_offset == requested_offset
+        && *length == requested_len
+    {
+        let mut iter = block_span_iter_slice(SliceOffset::from(*slice_offset), *length, layout);
+        if let Some(block) = iter.next()
+            && iter.next().is_none()
+        {
+            if block.len.as_usize() != output.len() {
+                return Err(ReadPlanError::Invalid(
+                    "block spans do not cover the data segment".into(),
+                ));
+            }
+            let key = (*slice_id, block.index.as_u32());
+            if let Some(cache) = &plan.parent_cache {
+                if !store.try_read_cached_range(key, block.offset, output).await {
+                    cache.read(store, key, block.offset, output).await?;
+                }
+            } else {
+                store.read_range(key, block.offset, output).await?;
+            }
+            return Ok(());
+        }
+    }
 
     zero_uncovered_ranges(
         output,

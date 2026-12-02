@@ -642,6 +642,24 @@ pub trait WorkspaceStore: Send + Sync {
         None
     }
 
+    /// Peek at the head record this store last committed for `head` without
+    /// consuming the mutation hint.
+    fn peek_committed_head(&self, _head: LayerId) -> Option<LayerRecord> {
+        None
+    }
+
+    /// Returns true iff sealed layer `layer_id` contains zero inode, dentry,
+    /// xattr, ACL, or extent deltas for any inode in `2..=highest_packed_inode`.
+    /// Used to soundly arm the untouched-lower fast path on hybrid packed+native
+    /// sealed bases where native subtrees live strictly above `highest_packed_inode`.
+    async fn sealed_layer_packed_range_untouched(
+        &self,
+        _layer_id: LayerId,
+        _highest_packed_inode: i64,
+    ) -> Result<bool, WorkspaceError> {
+        Ok(false)
+    }
+
     /// Per-inode read fence for a frozen base: the head/lease guard is still
     /// held, the head still sits on `base`, and this inode's upper rows are
     /// exactly `expected`. Unrelated writes to other inodes do not fence.
@@ -703,6 +721,12 @@ pub trait WorkspaceStore: Send + Sync {
             ("slice", Some(bucket)) => self.allocate_id(&format!("slice/{bucket}")).await,
             _ => self.allocate_id(name).await,
         }
+    }
+    /// Raise the durable `"slice"` allocator floor to at least `floor` so
+    /// independent namespaces sharing one S3 bucket never collide on
+    /// `chunks-v2/<slice_id>/0` create-only uploads.
+    async fn seed_slice_allocator_floor(&self, _floor: i64) -> Result<(), WorkspaceError> {
+        Ok(())
     }
     async fn create_volume_root(
         &self,

@@ -357,6 +357,10 @@ pub(crate) struct LeaseLocalFence {
     pub(super) cache: Arc<UpperRowCache>,
     pub(super) validity: Arc<crate::workspace::lifecycle::LeaseValidity>,
     pub(super) untouched_ticket: Option<RowTicket>,
+    pub(super) upper_touched: Option<(
+        Arc<super::UpperTouchedTracker>,
+        crate::workspace::ids::LayerId,
+    )>,
 }
 
 impl LeaseLocalFence {
@@ -365,11 +369,17 @@ impl LeaseLocalFence {
         ino: i64,
         expected: &[crate::workspace::model::InodeDelta],
     ) -> bool {
-        if ino != 1
-            && expected.is_empty()
-            && let Some(ticket) = self.untouched_ticket
-        {
-            return self.cache.ticket_is_current(ticket) && self.validity.authoritative();
+        if ino != 1 && expected.is_empty() {
+            if let Some(ticket) = self.untouched_ticket {
+                return self.cache.ticket_is_current(ticket) && self.validity.authoritative();
+            }
+            if let Some((tracker, head_id)) = &self.upper_touched
+                && tracker.is_inode_and_extent_untouched(*head_id, ino)
+                && self.cache.is_authoritative()
+                && self.validity.authoritative()
+            {
+                return true;
+            }
         }
         let same = matches!(
             self.cache.get(&RowKey::Inode(ino)),
