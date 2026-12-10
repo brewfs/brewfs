@@ -2735,3 +2735,320 @@ async fn writable_acl_created_and_handle_authority_cannot_bypass_lease_fencing()
         before
     );
 }
+
+#[tokio::test]
+async fn non_owner_with_write_access_can_clear_only_suid_sgid_bits() {
+    let meta = test_meta().await;
+    for (initial, cleared) in [
+        (0o4777, 0o0777),
+        (0o2777, 0o0777),
+        (0o6777, 0o0777),
+        (0o6767, 0o2767),
+    ] {
+        let ino = meta
+            .create_node_with_umask(
+                1,
+                format!("suid-{initial:o}"),
+                FileType::File,
+                initial,
+                0,
+                0,
+                0,
+                0,
+            )
+            .await
+            .unwrap()
+            .ino;
+        let changed = meta
+            .set_attr_as(
+                ino,
+                &SetAttrRequest {
+                    mode: Some(cleared),
+                    ..Default::default()
+                },
+                SetAttrFlags::empty(),
+                65534,
+                &[65534],
+            )
+            .await
+            .unwrap();
+        assert_eq!(changed.mode & 0o7777, cleared);
+        assert_eq!(
+            meta.stat(ino).await.unwrap().unwrap().mode & 0o7777,
+            cleared
+        );
+    }
+
+    // Named POSIX ACL granting write to uid 1234 (mask rw-, other ---, non-member gid 3000)
+    // permits clearing SUID while keeping the extended ACL intact.
+    let acl_ino = meta
+        .create_node_with_umask(1, "suid-acl".into(), FileType::File, 0o4660, 0, 0, 0, 0)
+        .await
+        .unwrap()
+        .ino;
+    let acl_bytes = named_acl(0o660);
+    meta.set_xattr(acl_ino, "system.posix_acl_access", &acl_bytes, 0)
+        .await
+        .unwrap();
+    meta.set_attr(
+        acl_ino,
+        &SetAttrRequest {
+            mode: Some(0o4660),
+            ..Default::default()
+        },
+        SetAttrFlags::empty(),
+    )
+    .await
+    .unwrap();
+    let expected_acl = meta
+        .get_xattr(acl_ino, "system.posix_acl_access")
+        .await
+        .unwrap();
+    let changed = meta
+        .set_attr_as(
+            acl_ino,
+            &SetAttrRequest {
+                mode: Some(0o0660),
+                ..Default::default()
+            },
+            SetAttrFlags::empty(),
+            1234,
+            &[3000],
+        )
+        .await
+        .unwrap();
+    assert_eq!(changed.mode & 0o7777, 0o0660);
+    assert_eq!(
+        meta.get_xattr(acl_ino, "system.posix_acl_access")
+            .await
+            .unwrap(),
+        expected_acl
+    );
+
+    // If POSIX ACL mask strips write (0o600 -> mask ---), uid 1234 is denied with EPERM.
+    let masked_ino = meta
+        .create_node_with_umask(
+            1,
+            "suid-acl-masked".into(),
+            FileType::File,
+            0o4600,
+            0,
+            0,
+            0,
+            0,
+        )
+        .await
+        .unwrap()
+        .ino;
+    meta.set_xattr(masked_ino, "system.posix_acl_access", &named_acl(0o600), 0)
+        .await
+        .unwrap();
+    meta.set_attr(
+        masked_ino,
+        &SetAttrRequest {
+            mode: Some(0o4600),
+            ..Default::default()
+        },
+        SetAttrFlags::empty(),
+    )
+    .await
+    .unwrap();
+    let err = meta
+        .set_attr_as(
+            masked_ino,
+            &SetAttrRequest {
+                mode: Some(0o0600),
+                ..Default::default()
+            },
+            SetAttrFlags::empty(),
+            1234,
+            &[3000],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MetaError::Io(e) if e.raw_os_error() == Some(libc::EPERM)));
+    assert_eq!(
+        meta.stat(masked_ino).await.unwrap().unwrap().mode & 0o7777,
+        0o4600
+    );
+}
+
+#[tokio::test]
+async fn non_owner_suid_sgid_clear_rejects_unwritable_extra_bits_dirs_and_timestamps() {
+    let meta = test_meta().await;
+
+    // 1. Unwritable SUID file (0o4755) cannot be stripped by non-owner.
+    let ro_ino = meta
+        .create_node_with_umask(1, "suid-ro".into(), FileType::File, 0o4755, 0, 0, 0, 0)
+        .await
+        .unwrap()
+        .ino;
+    let err = meta
+        .set_attr_as(
+            ro_ino,
+            &SetAttrRequest {
+                mode: Some(0o0755),
+                ..Default::default()
+            },
+            SetAttrFlags::empty(),
+            65534,
+            &[65534],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MetaError::Io(e) if e.raw_os_error() == Some(libc::EPERM)));
+    assert_eq!(
+        meta.stat(ro_ino).await.unwrap().unwrap().mode & 0o7777,
+        0o4755
+    );
+
+    // 2. Control ACL denying write blocks SUID clear even when mode is 0o4777.
+    let denied_ino = meta
+        .create_node_with_umask(
+            1,
+            "suid-acl-deny".into(),
+            FileType::File,
+            0o4777,
+            0,
+            0,
+            0,
+            0,
+        )
+        .await
+        .unwrap()
+        .ino;
+    meta.set_xattr(
+        denied_ino,
+        "system.brewfs.acl",
+        &control_acl_json("access", Some("---")),
+        0,
+    )
+    .await
+    .unwrap();
+    let err = meta
+        .set_attr_as(
+            denied_ino,
+            &SetAttrRequest {
+                mode: Some(0o0777),
+                ..Default::default()
+            },
+            SetAttrFlags::empty(),
+            1234,
+            &[3000],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MetaError::Io(e) if e.raw_os_error() == Some(libc::EPERM)));
+    assert_eq!(
+        meta.stat(denied_ino).await.unwrap().unwrap().mode & 0o7777,
+        0o4777
+    );
+
+    // 3. Changing permission bits, clearing sticky, adding SUID, or no-op must still fail.
+    for (initial, attempted) in [
+        (0o4777, 0o0755),
+        (0o1777, 0o0777),
+        (0o0777, 0o4777),
+        (0o4777, 0o4777),
+    ] {
+        let ino = meta
+            .create_node_with_umask(
+                1,
+                format!("bad-{initial:o}-{attempted:o}"),
+                FileType::File,
+                initial,
+                0,
+                0,
+                0,
+                0,
+            )
+            .await
+            .unwrap()
+            .ino;
+        let err = meta
+            .set_attr_as(
+                ino,
+                &SetAttrRequest {
+                    mode: Some(attempted),
+                    ..Default::default()
+                },
+                SetAttrFlags::empty(),
+                65534,
+                &[65534],
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MetaError::Io(e) if e.raw_os_error() == Some(libc::EPERM)));
+        assert_eq!(
+            meta.stat(ino).await.unwrap().unwrap().mode & 0o7777,
+            initial
+        );
+    }
+
+    // 4. Directories are excluded from non-owner SGID clearing.
+    let dir_ino = meta
+        .create_node_with_umask(1, "sgid-dir".into(), FileType::Dir, 0o2777, 0, 0, 0, 0)
+        .await
+        .unwrap()
+        .ino;
+    let err = meta
+        .set_attr_as(
+            dir_ino,
+            &SetAttrRequest {
+                mode: Some(0o0777),
+                ..Default::default()
+            },
+            SetAttrFlags::empty(),
+            65534,
+            &[65534],
+        )
+        .await
+        .unwrap_err();
+    assert!(matches!(err, MetaError::Io(e) if e.raw_os_error() == Some(libc::EPERM)));
+    assert_eq!(
+        meta.stat(dir_ino).await.unwrap().unwrap().mode & 0o7777,
+        0o2777
+    );
+
+    // 5. Piggybacking explicit user timestamps or uid/gid onto SUID clear must fail.
+    let ts_ino = meta
+        .create_node_with_umask(1, "suid-ts".into(), FileType::File, 0o4777, 0, 0, 0, 0)
+        .await
+        .unwrap()
+        .ino;
+    for (req, flags) in [
+        (
+            SetAttrRequest {
+                mode: Some(0o0777),
+                mtime: Some(12345),
+                ..Default::default()
+            },
+            SetAttrFlags::empty(),
+        ),
+        (
+            SetAttrRequest {
+                mode: Some(0o0777),
+                ..Default::default()
+            },
+            SetAttrFlags::SET_MTIME_NOW,
+        ),
+        (
+            SetAttrRequest {
+                mode: Some(0o0777),
+                gid: Some(65534),
+                ..Default::default()
+            },
+            SetAttrFlags::empty(),
+        ),
+    ] {
+        let err = meta
+            .set_attr_as(ts_ino, &req, flags, 65534, &[65534])
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MetaError::Io(e) if e.raw_os_error() == Some(libc::EPERM)));
+        assert_eq!(
+            meta.stat(ts_ino).await.unwrap().unwrap().mode & 0o7777,
+            0o4777
+        );
+    }
+}

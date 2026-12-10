@@ -31,6 +31,17 @@ impl LeaseValidity {
         validity
     }
 
+    /// Permanently non-authoritative lease validity for `MountMode::Shared`.
+    /// `authoritative()` is always `false`, even after `extend()`, ensuring all
+    /// exclusive-lease client caches and untouched-subtree shortcuts stay off.
+    pub fn non_authoritative() -> Self {
+        Self {
+            origin: Instant::now(),
+            until_ns: AtomicU64::new(0),
+            revoked: AtomicBool::new(true),
+        }
+    }
+
     /// A renewal that was sent at `started` succeeded with this `ttl`.
     pub fn extend(&self, started: Instant, ttl: Duration) {
         let until = started

@@ -2858,15 +2858,23 @@ where
             }
             .map_err(Into::<Errno>::into)?;
         }
-        let fh = self
-            .open_fresh_ino(ino as i64, read, write, append)
+        let (fh, shared_keep_cache) = self
+            .open_fresh_ino_with_cache_hint(ino as i64, read, write, append)
             .await
             .map_err(Into::<Errno>::into)?;
 
         // ReplyOpen.flags carries FUSE FOPEN_* bits, not the caller's O_* flags.
+        let mut reply_flags = self.open_reply_flags(read, write);
+        if self.meta_layer().shared_multi_mount() {
+            if shared_keep_cache && (reply_flags & FOPEN_DIRECT_IO == 0) {
+                reply_flags |= FOPEN_KEEP_CACHE;
+            } else {
+                reply_flags &= !FOPEN_KEEP_CACHE;
+            }
+        }
         Ok(ReplyOpen {
             fh,
-            flags: self.open_reply_flags(read, write),
+            flags: reply_flags,
         })
     }
 

@@ -39,6 +39,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         if self.packed_lower().is_some() {
             return Err(workspace_to_meta(WorkspaceError::Fenced));
         }
+        self.reset_shared_row_checks();
         let snapshot = self.permission_snapshot_once(vec![ino], None).await?;
         let permission = Self::decode_permission_inode(&snapshot, ino)?;
         Ok((
@@ -52,6 +53,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
     }
 
     pub(super) async fn retain_mutation_version(&self) -> Result<MutationVersion, MetaError> {
+        self.reset_shared_row_checks();
         if let Some(lower) = self.packed_lower() {
             if !self.store.supports_packed_permissions() {
                 return Err(MetaError::NotSupported(
@@ -371,7 +373,16 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         let expected_head_id = request.expected_layers[0].layer_id;
         let expected_next_seq = request.expected_layers[0].next_sequence;
         self.invalidate_rows_written(&written);
-        let result = if let Some(lower) = self.packed_lower() {
+        let result = if self.mount_mode.is_shared() {
+            let row_checks = self.take_shared_row_checks();
+            self.store
+                .apply_shared_versioned_mutation(super::super::catalog::SharedVersionedMutation {
+                    mutation: request,
+                    row_checks,
+                    packed_binding: self.packed_lower().map(|lower| lower.binding.clone()),
+                })
+                .await
+        } else if let Some(lower) = self.packed_lower() {
             self.store
                 .apply_packed_versioned_mutation(request, lower.binding.clone())
                 .await

@@ -9,6 +9,86 @@ use uuid::Uuid;
 pub const WORKSPACE_SCHEMA_VERSION: u32 = 1;
 pub const LAYER_CHAIN_HARD_LIMIT: u32 = 32;
 
+/// Mount concurrency mode for a writable delta workspace.
+///
+/// `Exclusive` (default) acquires the single-writer workspace lease and enables
+/// all lease-proven local caching fast paths. `Shared` registers an independent
+/// per-mount session so multiple FUSE mounts can concurrently read and write
+/// the same workspace with per-row CAS and close-to-open semantics.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum MountMode {
+    #[default]
+    Exclusive,
+    Shared,
+}
+
+impl MountMode {
+    pub const fn is_shared(self) -> bool {
+        matches!(self, Self::Shared)
+    }
+
+    pub const fn is_exclusive(self) -> bool {
+        matches!(self, Self::Exclusive)
+    }
+}
+
+impl fmt::Display for MountMode {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Exclusive => formatter.write_str("exclusive"),
+            Self::Shared => formatter.write_str("shared"),
+        }
+    }
+}
+
+impl FromStr for MountMode {
+    type Err = WorkspaceError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "exclusive" => Ok(Self::Exclusive),
+            "shared" => Ok(Self::Shared),
+            other => Err(WorkspaceError::InvalidReadPlan(format!(
+                "invalid mount mode '{other}'; expected 'exclusive' or 'shared'"
+            ))),
+        }
+    }
+}
+
+/// Independent per-mount session record persisted in additive sidecar KV keys
+/// (`shared-session/{workspace_id}/{session_id}`) so existing bincode records
+/// (`WorkspaceRecord`, `SnapshotLease`, `LayerRecord`) remain byte-compatible.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct SharedMountSessionRecord {
+    pub session_id: LeaseId,
+    pub workspace_id: WorkspaceId,
+    pub base_revision: BaseRevision,
+    pub holder_generation: u64,
+    pub writable: bool,
+    pub state: LeaseState,
+    pub expires_at_ns: i64,
+    pub created_at_ns: i64,
+    pub updated_at_ns: i64,
+}
+
+impl SharedMountSessionRecord {
+    /// Convert to a `SnapshotLease` view for session metadata / telemetry reuse.
+    pub fn as_snapshot_lease(&self) -> SnapshotLease {
+        SnapshotLease {
+            lease_id: self.session_id,
+            workspace_id: self.workspace_id,
+            base_revision: self.base_revision.clone(),
+            holder_generation: self.holder_generation,
+            writable: self.writable,
+            state: self.state,
+            expires_at_ns: self.expires_at_ns,
+            created_at_ns: self.created_at_ns,
+            updated_at_ns: self.updated_at_ns,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct VolumeHeader {
     pub volume_format: String,

@@ -105,6 +105,13 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         if ttl.is_zero() || !self.store.supports_versioned_permissions() {
             return Ok(None);
         }
+        // Align shared multi-mount kernel entry/attr caching with JuiceFS's
+        // bounded 1s TTL so cross-mount updates become visible promptly.
+        let ttl = if self.mount_mode.is_shared() {
+            ttl.min(Duration::from_secs(1))
+        } else {
+            ttl
+        };
         // Serialize refreshes, not metadata operations. No background worker
         // or notifications can deadlock a FUSE mutation awaiting its reply.
         let mut cache = self.kernel_cache.lock().await;
@@ -158,10 +165,17 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                     .await
                     .map_err(workspace_to_meta)?;
             }
-            self.store
-                .validate_read_fence(guard.clone(), layers.clone())
-                .await
-                .map_err(workspace_to_meta)?;
+            if self.mount_mode.is_shared() {
+                self.store
+                    .validate_shared_read_fence(guard.clone(), layers.clone())
+                    .await
+                    .map_err(workspace_to_meta)?;
+            } else {
+                self.store
+                    .validate_read_fence(guard.clone(), layers.clone())
+                    .await
+                    .map_err(workspace_to_meta)?;
+            }
             Ok(layers)
         })
         .await?;

@@ -586,6 +586,7 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
                 request.expected_binding.binding.binding_version,
             ),
             packed_history_key(request.guard.workspace_id, 1),
+            shared_sessions::shared_session_key(request.guard.workspace_id, request.guard.lease_id),
         ];
         for _ in 0..CAS_MAX_RETRIES {
             let (_registry_owner, registry_checks) = self
@@ -655,20 +656,37 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
             }
             let workspace: WorkspaceRecord = decode_required(&values[5])?;
             let head: LayerRecord = decode_required(&values[6])?;
-            let lease: SnapshotLease = decode_required(&values[7])?;
             let base: LayerRecord = decode_required(&values[8])?;
-            if recovery.is_some() {
-                // Remaining identities and exact fields are proved by the
-                // opaque token's checks and their merge with these hot rows.
-                if workspace.state != WorkspaceState::Sealing
-                    || head.state != LayerState::Sealing
-                    || lease.expires_at_ns <= now
-                {
-                    return Err(WorkspaceError::Fenced);
+            let authority_expires_at_ns = if values[7].is_some() {
+                let lease: SnapshotLease = decode_required(&values[7])?;
+                if recovery.is_some() {
+                    // Remaining identities and exact fields are proved by the
+                    // opaque token's checks and their merge with these hot rows.
+                    if workspace.state != WorkspaceState::Sealing
+                        || head.state != LayerState::Sealing
+                        || lease.expires_at_ns <= now
+                    {
+                        return Err(WorkspaceError::Fenced);
+                    }
+                } else {
+                    checked_hot_guard(&workspace, &head, &lease, &request.guard, now)?;
                 }
+                lease.expires_at_ns
+            } else if recovery.is_none() {
+                let session = shared_sessions::decode_shared_session(
+                    values[13].as_deref().ok_or(WorkspaceError::Fenced)?,
+                )?;
+                shared_sessions::checked_shared_hot_guard(
+                    &workspace,
+                    &head,
+                    &session,
+                    &request.guard,
+                    now,
+                )?;
+                session.expires_at_ns
             } else {
-                checked_hot_guard(&workspace, &head, &lease, &request.guard, now)?;
-            }
+                return Err(WorkspaceError::Fenced);
+            };
             if [head, base] != request.expected_layers {
                 return Err(WorkspaceError::Busy);
             }
@@ -744,7 +762,7 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
                 tokio::task::yield_now().await;
                 continue;
             }
-            let mut deadline = lease.expires_at_ns.min(expires);
+            let mut deadline = authority_expires_at_ns.min(expires);
             if let Some((authority, native_deadline)) = &recovery_authority {
                 if !merge_reader_authority_checks(&mut checks, authority) {
                     tokio::task::yield_now().await;

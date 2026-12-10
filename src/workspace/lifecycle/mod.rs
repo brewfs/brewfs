@@ -15,7 +15,7 @@ use super::error::WorkspaceError;
 use super::ids::{LayerId, LeaseId, WorkspaceId};
 use super::metrics::{WorkspaceMetrics, global_workspace_metrics};
 use super::model::{
-    BaseRevision, LayerRecord, LayerState, SnapshotLease, ViewContext, WorkspaceRecord,
+    BaseRevision, LayerRecord, LayerState, MountMode, SnapshotLease, ViewContext, WorkspaceRecord,
 };
 
 mod lease_validity;
@@ -116,6 +116,7 @@ pub struct WorkspaceMountSession<W> {
     store: Arc<W>,
     pub lease: SnapshotLease,
     pub view: ViewContext,
+    mount_mode: MountMode,
     heartbeat: Option<LeaseHeartbeat>,
     packed: Option<packed_mount_session::PackedMountRuntime>,
     /// Shared with the heartbeat; see `LeaseValidity`.
@@ -126,6 +127,112 @@ impl<W: WorkspaceStore + 'static> WorkspaceMountSession<W> {
     /// Local proof that this session still holds its exclusive lease.
     pub fn lease_validity(&self) -> Arc<LeaseValidity> {
         self.validity.clone()
+    }
+
+    pub fn mount_mode(&self) -> MountMode {
+        self.mount_mode
+    }
+
+    pub async fn acquire_shared(
+        store: Arc<W>,
+        workspace_id: WorkspaceId,
+        holder_generation: u64,
+        ttl: Duration,
+        heartbeat_interval: Duration,
+    ) -> Result<Self, WorkspaceError> {
+        let metrics = global_workspace_metrics();
+        let result = Self::acquire_shared_inner(
+            store,
+            workspace_id,
+            holder_generation,
+            ttl,
+            heartbeat_interval,
+        )
+        .await;
+        metrics.record_mount(result.is_ok());
+        if result.is_ok() {
+            metrics.add_active_lease();
+        }
+        result
+    }
+
+    async fn acquire_shared_inner(
+        store: Arc<W>,
+        workspace_id: WorkspaceId,
+        holder_generation: u64,
+        ttl: Duration,
+        heartbeat_interval: Duration,
+    ) -> Result<Self, WorkspaceError> {
+        store.capabilities().validate_for_v1_mount()?;
+        let workspace = store.load_workspace(workspace_id).await?;
+        let chain = store.load_layer_chain(workspace.head_layer_id).await?;
+        if !is_fixed_layer_pair(&chain) {
+            return Err(WorkspaceError::CorruptMetadata(
+                "workspace mount requires one immutable lower and one writable overlay".into(),
+            ));
+        }
+        let ttl_ns = duration_ns(ttl)?;
+        let session = store
+            .acquire_shared_session(AcquireLease {
+                workspace_id,
+                lease_id: LeaseId::new(),
+                holder_generation,
+                ttl_ns,
+            })
+            .await?;
+        let checked_workspace = store.load_workspace(workspace_id).await;
+        let binding = match checked_workspace {
+            Ok(current)
+                if current.state == super::model::WorkspaceState::Active
+                    && current.head_layer_id == workspace.head_layer_id
+                    && current.head_epoch == workspace.head_epoch
+                    && current.active_lease.is_none()
+                    && session.base_revision.layer_id == chain[1].layer_id
+                    && Some(session.base_revision.sealed_version) == chain[1].sealed_version
+                    && Some(session.base_revision.root_hash) == chain[1].root_hash =>
+            {
+                Ok(())
+            }
+            Ok(_) => Err(WorkspaceError::Fenced),
+            Err(error) => Err(error),
+        };
+        if let Err(error) = binding {
+            let _ = store
+                .release_shared_session(ReleaseLease {
+                    lease_id: session.session_id,
+                    holder_generation: session.holder_generation,
+                })
+                .await;
+            return Err(error);
+        }
+        let lease = session.as_snapshot_lease();
+        let view = ViewContext {
+            workspace_id,
+            head_layer_id: workspace.head_layer_id,
+            head_epoch: workspace.head_epoch,
+            lease_id: lease.lease_id,
+            holder_generation,
+        };
+        // Shared mode must never treat its session as an exclusive local proof.
+        let validity = Arc::new(LeaseValidity::non_authoritative());
+        let heartbeat = LeaseHeartbeat::spawn_with_mode(
+            store.clone(),
+            lease.lease_id,
+            holder_generation,
+            ttl,
+            heartbeat_interval,
+            validity.clone(),
+            MountMode::Shared,
+        );
+        Ok(Self {
+            store,
+            lease,
+            view,
+            mount_mode: MountMode::Shared,
+            heartbeat: Some(heartbeat),
+            packed: None,
+            validity,
+        })
     }
 
     pub async fn acquire(
@@ -223,6 +330,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMountSession<W> {
             store,
             lease,
             view,
+            mount_mode: MountMode::Exclusive,
             heartbeat: Some(heartbeat),
             packed: None,
             validity,
@@ -263,6 +371,13 @@ impl<W: WorkspaceStore + 'static> WorkspaceMountSession<W> {
         }
         let result = if let Some(packed) = self.packed.take() {
             packed.abort_unattached().await
+        } else if self.mount_mode.is_shared() {
+            self.store
+                .release_shared_session(ReleaseLease {
+                    lease_id: self.lease.lease_id,
+                    holder_generation: self.lease.holder_generation,
+                })
+                .await
         } else {
             self.store
                 .release_lease(ReleaseLease {
@@ -313,6 +428,26 @@ impl LeaseHeartbeat {
         interval: Duration,
         validity: Arc<LeaseValidity>,
     ) -> Self {
+        Self::spawn_with_mode(
+            store,
+            lease_id,
+            holder_generation,
+            ttl,
+            interval,
+            validity,
+            MountMode::Exclusive,
+        )
+    }
+
+    fn spawn_with_mode<W: WorkspaceStore + 'static>(
+        store: Arc<W>,
+        lease_id: LeaseId,
+        holder_generation: u64,
+        ttl: Duration,
+        interval: Duration,
+        validity: Arc<LeaseValidity>,
+        mount_mode: MountMode,
+    ) -> Self {
         let cancel = CancellationToken::new();
         let task_cancel = cancel.clone();
         let owner_validity = validity.clone();
@@ -332,17 +467,33 @@ impl LeaseHeartbeat {
                     _ = task_cancel.cancelled() => break,
                     _ = timer.tick() => {
                         let started = Instant::now();
-                        if let Err(error) = store.renew_lease(RenewLease {
-                            lease_id,
-                            holder_generation,
-                            ttl_ns,
-                        }).await {
+                        let renew_result = match mount_mode {
+                            MountMode::Exclusive => store
+                                .renew_lease(RenewLease {
+                                    lease_id,
+                                    holder_generation,
+                                    ttl_ns,
+                                })
+                                .await
+                                .map(|_| ()),
+                            MountMode::Shared => store
+                                .renew_shared_session(RenewLease {
+                                    lease_id,
+                                    holder_generation,
+                                    ttl_ns,
+                                })
+                                .await
+                                .map(|_| ()),
+                        };
+                        if let Err(error) = renew_result {
                             validity.revoke();
-                            tracing::warn!(?error, %lease_id, holder_generation,
+                            tracing::warn!(?error, %lease_id, holder_generation, ?mount_mode,
                                 "workspace lease heartbeat failed");
                             break;
                         }
-                        validity.extend(started, ttl);
+                        if mount_mode.is_exclusive() {
+                            validity.extend(started, ttl);
+                        }
                     }
                 }
             }

@@ -431,6 +431,10 @@ pub struct WorkspaceMetaLayer<W> {
     head_layer_touched: std::sync::atomic::AtomicBool,
     upper_touched: Arc<UpperTouchedTracker>,
     lower: WorkspaceLower,
+    mount_mode: super::model::MountMode,
+    /// Per-attempt upper-row preconditions captured during `MountMode::Shared`
+    /// mutations (under `mutation_gate`) and verified atomically in the per-row CAS.
+    shared_row_checks: std::sync::Mutex<Vec<super::catalog::SharedRowCheck>>,
 }
 
 fn validate_fixed_layer_pair(chain: &[LayerRecord]) -> Result<(), WorkspaceError> {
@@ -627,6 +631,107 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             head_layer_touched: std::sync::atomic::AtomicBool::new(false),
             upper_touched: Arc::new(UpperTouchedTracker::default()),
             lower: WorkspaceLower::Native,
+            mount_mode: super::model::MountMode::Exclusive,
+            shared_row_checks: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// Configure mount concurrency mode (`Exclusive` default vs `Shared`
+    /// multi-mount). `Shared` permanently disables exclusive-lease local caches
+    /// and untouched-subtree shortcuts so reads observe cross-mount mutations.
+    pub fn with_mount_mode(mut self, mode: super::model::MountMode) -> Self {
+        self.mount_mode = mode;
+        if mode.is_shared() {
+            self.lease_validity = Some(Arc::new(
+                super::lifecycle::LeaseValidity::non_authoritative(),
+            ));
+            self.untouched_upper_fast_path = false;
+            self.packed_untouched_tracker_enabled = false;
+            self.empty_query_cache_enabled = false;
+            self.upper_rows = None;
+            self.namespace_rows = None;
+            self.upper_touched.poison();
+        }
+        self
+    }
+
+    pub fn mount_mode(&self) -> super::model::MountMode {
+        self.mount_mode
+    }
+
+    pub(super) fn reset_shared_row_checks(&self) {
+        if self.mount_mode.is_shared() {
+            self.shared_row_checks.lock().unwrap().clear();
+        }
+    }
+
+    pub(super) fn record_shared_row_check(&self, check: super::catalog::SharedRowCheck) {
+        if !self.mount_mode.is_shared() {
+            return;
+        }
+        use super::catalog::SharedRowCheck;
+        let mut checks = self.shared_row_checks.lock().unwrap();
+        let exists = checks.iter().any(|existing| match (existing, &check) {
+            (SharedRowCheck::Inode { ino: a, .. }, SharedRowCheck::Inode { ino: b, .. }) => a == b,
+            (
+                SharedRowCheck::Dentry {
+                    parent_ino: pa,
+                    name: na,
+                    ..
+                },
+                SharedRowCheck::Dentry {
+                    parent_ino: pb,
+                    name: nb,
+                    ..
+                },
+            ) => pa == pb && na == nb,
+            (
+                SharedRowCheck::Xattr {
+                    ino: ia, name: na, ..
+                },
+                SharedRowCheck::Xattr {
+                    ino: ib, name: nb, ..
+                },
+            ) => ia == ib && na == nb,
+            (
+                SharedRowCheck::Acl {
+                    ino: ia,
+                    acl_type: ta,
+                    acl_id: ida,
+                    ..
+                },
+                SharedRowCheck::Acl {
+                    ino: ib,
+                    acl_type: tb,
+                    acl_id: idb,
+                    ..
+                },
+            ) => ia == ib && ta == tb && ida == idb,
+            _ => false,
+        });
+        if !exists {
+            checks.push(check);
+        }
+    }
+
+    pub(super) fn take_shared_row_checks(&self) -> Vec<super::catalog::SharedRowCheck> {
+        if !self.mount_mode.is_shared() {
+            return Vec::new();
+        }
+        std::mem::take(&mut *self.shared_row_checks.lock().unwrap())
+    }
+
+    fn layers_match_for_mutation(
+        &self,
+        observed: &[LayerRecord; 2],
+        expected: &[LayerRecord; 2],
+    ) -> bool {
+        if self.mount_mode.is_shared() {
+            observed[0].layer_id == expected[0].layer_id
+                && observed[0].state == LayerState::Writable
+                && observed[1] == expected[1]
+        } else {
+            observed == expected
         }
     }
 
@@ -1339,11 +1444,17 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             .map_err(workspace_to_meta)?;
         let guard = self.guard().await;
         let chain = self.chain().await?;
-        let layers = self
-            .store
-            .read_fenced_layers(guard.clone(), chain[1].clone())
-            .await
-            .map_err(workspace_to_meta)?;
+        let layers = if self.mount_mode.is_shared() {
+            self.store
+                .read_shared_fenced_layers(guard.clone(), chain[1].clone())
+                .await
+                .map_err(workspace_to_meta)?
+        } else {
+            self.store
+                .read_fenced_layers(guard.clone(), chain[1].clone())
+                .await
+                .map_err(workspace_to_meta)?
+        };
         if layers[1].layer_id != lower.binding.base_layer_id {
             return Err(workspace_to_meta(WorkspaceError::Fenced));
         }
@@ -1367,10 +1478,17 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             // Single-step reads carry no owner and need no recheck.
             // Multi-step enumeration fences re-check the head/lease.
             if reader_owner.is_some() {
-                self.store
-                    .validate_read_fence(guard, layers)
-                    .await
-                    .map_err(workspace_to_meta)?;
+                if self.mount_mode.is_shared() {
+                    self.store
+                        .validate_shared_read_fence(guard, layers)
+                        .await
+                        .map_err(workspace_to_meta)?;
+                } else {
+                    self.store
+                        .validate_read_fence(guard, layers)
+                        .await
+                        .map_err(workspace_to_meta)?;
+                }
             }
         }
         Ok(())
@@ -1524,6 +1642,14 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                         .map_err(workspace_to_meta)?;
                 }
                 let rows = row_cache::Retained::new(loaded);
+                if self.mount_mode.is_shared() && !chain.is_empty() {
+                    let head_id = chain[0].layer_id;
+                    let upper = rows.iter().find(|r| r.layer_id == head_id).cloned();
+                    self.record_shared_row_check(super::catalog::SharedRowCheck::Inode {
+                        ino,
+                        expected: upper,
+                    });
+                }
                 if let (Some(cache), Some(ticket)) = (cache, ticket) {
                     cache.insert(
                         ticket,
@@ -1919,6 +2045,15 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                         loaded
                     }
                 });
+                if self.mount_mode.is_shared() && !chain.is_empty() {
+                    let head_id = chain[0].layer_id;
+                    let upper = rows.iter().find(|r| r.layer_id == head_id).cloned();
+                    self.record_shared_row_check(super::catalog::SharedRowCheck::Dentry {
+                        parent_ino: parent,
+                        name: name.to_vec(),
+                        expected: upper,
+                    });
+                }
                 if let (Some(cache), Some(ticket)) = (cache, ticket) {
                     cache.insert(ticket, key, row_cache::RowValue::Dentry(rows.clone()));
                 }
@@ -2003,7 +2138,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         dentry: Option<(i64, Vec<u8>)>,
     ) -> Result<PermissionSnapshot, MetaError> {
         let snapshot = if let Some(lower) = self.packed_lower() {
-            self.merged_packed_permission_snapshot(lower, inodes.clone(), dentry)
+            self.merged_packed_permission_snapshot(lower, inodes.clone(), dentry.clone())
                 .await?
         } else {
             let chain = self.chain().await?;
@@ -2011,11 +2146,49 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                 .read_permission_snapshot(PermissionSnapshotQuery {
                     layer_ids: [chain[0].layer_id, chain[1].layer_id],
                     inodes: inodes.clone(),
-                    dentry,
+                    dentry: dentry.clone(),
                 })
                 .await
                 .map_err(workspace_to_meta)?
         };
+        if self.mount_mode.is_shared() {
+            let head_id = snapshot.layers[0].layer_id;
+            for &ino in &inodes {
+                let upper_inode = snapshot
+                    .inodes
+                    .iter()
+                    .find(|r| r.layer_id == head_id && r.ino == ino)
+                    .cloned();
+                self.record_shared_row_check(super::catalog::SharedRowCheck::Inode {
+                    ino,
+                    expected: upper_inode,
+                });
+                for xname in [ACCESS_XATTR, DEFAULT_XATTR, b"system.brewfs.acl".as_slice()] {
+                    let upper_xattr = snapshot
+                        .xattrs
+                        .iter()
+                        .find(|r| r.layer_id == head_id && r.ino == ino && r.name == xname)
+                        .cloned();
+                    self.record_shared_row_check(super::catalog::SharedRowCheck::Xattr {
+                        ino,
+                        name: xname.to_vec(),
+                        expected: upper_xattr,
+                    });
+                }
+            }
+            if let Some((parent, name)) = &dentry {
+                let upper_dentry = snapshot
+                    .dentries
+                    .iter()
+                    .find(|r| r.layer_id == head_id && r.parent_ino == *parent && r.name == *name)
+                    .cloned();
+                self.record_shared_row_check(super::catalog::SharedRowCheck::Dentry {
+                    parent_ino: *parent,
+                    name: name.clone(),
+                    expected: upper_dentry,
+                });
+            }
+        }
         // Retain only bounded topology hints across permission-cache eviction.
         // A stale hint may fetch an unnecessary row but cannot authorize a walk.
         for ino in inodes {
@@ -2257,7 +2430,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             }
             result => result?,
         };
-        if &snapshot.layers != expected {
+        if !self.layers_match_for_mutation(&snapshot.layers, expected) {
             return Err(workspace_to_meta(WorkspaceError::Busy));
         }
         let permission = Self::decode_permission_inode(&snapshot, ino);
@@ -2315,13 +2488,13 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                     Some(expected.clone()),
                 )
                 .await?;
-            if &snapshot.layers != expected {
+            if !self.layers_match_for_mutation(&snapshot.layers, expected) {
                 return Err(workspace_to_meta(WorkspaceError::Busy));
             }
             return Self::decode_permission_inode(&snapshot, ino);
         }
         let snapshot = self.permission_snapshot(vec![ino], None).await?;
-        if &snapshot.layers != expected {
+        if !self.layers_match_for_mutation(&snapshot.layers, expected) {
             return Err(workspace_to_meta(WorkspaceError::Busy));
         }
         Self::decode_permission_inode(&snapshot, ino)
@@ -2520,6 +2693,16 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         Ok(found)
     }
 
+    fn mode_only_clears_suid_sgid(current_mode: u32, requested_mode: u32) -> bool {
+        let current = current_mode & 0o7777;
+        let requested = requested_mode & 0o7777;
+        let changed = current ^ requested;
+        let cleared_suid_sgid = (current & 0o6000) & !(requested & 0o6000);
+        let added_suid_sgid = (requested & 0o6000) & !(current & 0o6000);
+
+        (changed & !0o6000) == 0 && added_suid_sgid == 0 && cleared_suid_sgid != 0
+    }
+
     #[allow(clippy::too_many_arguments)]
     async fn set_attr_checked(
         &self,
@@ -2545,20 +2728,10 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                     && req.uid.is_none()
                     && req.gid.is_none()
                     && req.flags.is_none();
+                let mut non_owner_suid_sgid_clear = false;
                 if let Some((uid, groups)) = actor
                     && uid != 0
                 {
-                    if (req.mode.is_some() || req.uid.is_some() || req.gid.is_some())
-                        && uid != inode.uid
-                        || req.uid.is_some_and(|new_uid| new_uid != inode.uid)
-                        || req.gid.is_some_and(|new_gid| {
-                            new_gid != inode.gid && !groups.contains(&new_gid)
-                        })
-                    {
-                        return Err(MetaError::Io(std::io::Error::from_raw_os_error(
-                            libc::EPERM,
-                        )));
-                    }
                     let allowed_write = || {
                         Self::inode_allows_actor(
                             &inode,
@@ -2569,15 +2742,41 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                             crate::meta::layer::open_access_mask().unwrap_or(2),
                         )
                     };
+                    let user_timestamps = req.atime.is_some()
+                        || req.mtime.is_some()
+                        || flags
+                            .intersects(SetAttrFlags::SET_ATIME_NOW | SetAttrFlags::SET_MTIME_NOW);
+                    non_owner_suid_sgid_clear = uid != inode.uid
+                        && inode.kind == file_type_code(FileType::File)
+                        && req.uid.is_none()
+                        && req.gid.is_none()
+                        && req.flags.is_none()
+                        && !user_timestamps
+                        && req
+                            .mode
+                            .is_some_and(|mode| Self::mode_only_clears_suid_sgid(inode.mode, mode));
+                    if non_owner_suid_sgid_clear {
+                        if !allowed_write()? {
+                            return Err(MetaError::Io(std::io::Error::from_raw_os_error(
+                                libc::EPERM,
+                            )));
+                        }
+                    } else if (req.mode.is_some() || req.uid.is_some() || req.gid.is_some())
+                        && uid != inode.uid
+                        || req.uid.is_some_and(|new_uid| new_uid != inode.uid)
+                        || req.gid.is_some_and(|new_gid| {
+                            new_gid != inode.gid && !groups.contains(&new_gid)
+                        })
+                    {
+                        return Err(MetaError::Io(std::io::Error::from_raw_os_error(
+                            libc::EPERM,
+                        )));
+                    }
                     if req.size.is_some() && !write_handle && !allowed_write()? {
                         return Err(MetaError::Io(std::io::Error::from_raw_os_error(
                             libc::EACCES,
                         )));
                     }
-                    let user_timestamps = req.atime.is_some()
-                        || req.mtime.is_some()
-                        || flags
-                            .intersects(SetAttrFlags::SET_ATIME_NOW | SetAttrFlags::SET_MTIME_NOW);
                     if user_timestamps
                         && req.size.is_none()
                         && req.mode.is_none()
@@ -2612,11 +2811,14 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                     inode.mode = mode & 0o7777;
                     if let Some((uid, groups)) = actor
                         && uid != 0
+                        && !non_owner_suid_sgid_clear
                         && !groups.contains(&req.gid.unwrap_or(inode.gid))
                     {
                         inode.mode &= !0o2000;
                     }
-                    if let Some(access) = access {
+                    if let Some(access) = access
+                        && !non_owner_suid_sgid_clear
+                    {
                         let acl = PosixAcl::decode(&access)
                             .map_err(|_| {
                                 MetaError::Io(std::io::Error::from_raw_os_error(libc::EIO))
@@ -3350,6 +3552,41 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
         self.stat(ino).await
     }
 
+    fn shared_multi_mount(&self) -> bool {
+        self.mount_mode.is_shared()
+    }
+
+    async fn open_stamp(&self, ino: i64) -> Result<Option<(FileAttr, Option<u64>)>, MetaError> {
+        let fence = self.packed_metadata_fence().await?;
+        let result = match self.resolve_inode_delta_state(ino).await? {
+            Resolution::Present(inode) => {
+                let data_version = inode.data_version;
+                Ok(Some((file_attr(&inode)?, Some(data_version))))
+            }
+            Resolution::Masked => Ok(None),
+            Resolution::Absent => {
+                let Some(lower) = self.packed_lower() else {
+                    return Ok(None);
+                };
+                if lower.budget.state().closed {
+                    return Err(MetaError::Io(std::io::Error::from_raw_os_error(
+                        libc::ENOMEM,
+                    )));
+                }
+                let attr = if ino == self.root_ino() {
+                    lower.metadata.stat_fresh(ino).await?
+                } else {
+                    lower.inode_hot(ino).await?.map(|hot| hot.attr.clone())
+                };
+                Ok(attr.map(|attr| (attr, Some(0))))
+            }
+        };
+        if result.is_ok() {
+            self.validate_packed_metadata_fence(fence).await?;
+        }
+        result
+    }
+
     async fn record_open(
         &self,
         ino: i64,
@@ -3415,7 +3652,7 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
                 result => result?,
             };
             if let Some(version) = &version
-                && **version != snapshot.layers
+                && !self.layers_match_for_mutation(&snapshot.layers, version)
             {
                 tokio::task::yield_now().await;
                 continue;
@@ -5023,6 +5260,22 @@ impl<W: WorkspaceStore + 'static> MetaLayer for WorkspaceMetaLayer<W> {
                         .await
                         .map_err(workspace_to_meta)?,
                 );
+                if self.mount_mode.is_shared() {
+                    let head_layer_id = chain[0].layer_id;
+                    let expected = rows
+                        .iter()
+                        .find(|row| {
+                            row.layer_id == head_layer_id
+                                && row.ino == inode
+                                && row.name.as_slice() == name
+                        })
+                        .cloned();
+                    self.record_shared_row_check(super::catalog::SharedRowCheck::Xattr {
+                        ino: inode,
+                        name: name.to_vec(),
+                        expected,
+                    });
+                }
                 if let (Some(cache), Some(ticket)) = (cache, ticket) {
                     cache.insert(ticket, key, row_cache::RowValue::Xattr(rows.clone()));
                 }
@@ -5394,7 +5647,9 @@ impl<W: WorkspaceStore + 'static> WorkspaceReadPlanProvider for WorkspaceMetaLay
             range_start: plan_range.start,
             range_end: plan_range.end,
         };
-        if let Some(plan) = self.resolver_cache.get_read_plan(&cache_key) {
+        if !self.mount_mode.is_shared()
+            && let Some(plan) = self.resolver_cache.get_read_plan(&cache_key)
+        {
             return if reuse_chunk_plan {
                 clip_read_plan(&plan, offset..end)
             } else {
@@ -5491,7 +5746,9 @@ impl<W: WorkspaceStore + 'static> WorkspaceReadPlanProvider for WorkspaceMetaLay
         } else {
             plan.clone()
         };
-        self.resolver_cache.insert_read_plan(cache_key, plan);
+        if !self.mount_mode.is_shared() {
+            self.resolver_cache.insert_read_plan(cache_key, plan);
+        }
         Ok(requested)
     }
 

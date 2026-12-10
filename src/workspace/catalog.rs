@@ -8,8 +8,8 @@ use super::error::WorkspaceError;
 use super::ids::{JournalId, LayerId, LeaseId, SnapshotId, WorkspaceId};
 use super::model::{
     AclDelta, BaseRevision, DataExtentDelta, DentryDelta, InodeDelta, InodeState, LayerRecord,
-    LayerState, SealJournal, SnapshotLease, SnapshotRecord, ValueOp, VolumeHeader, WorkspaceRecord,
-    XattrDelta,
+    LayerState, SealJournal, SharedMountSessionRecord, SnapshotLease, SnapshotRecord, ValueOp,
+    VolumeHeader, WorkspaceRecord, XattrDelta,
 };
 
 /// Shared by packed extent readers and writable-head publication admission.
@@ -434,6 +434,42 @@ impl VersionedMutation {
     }
 }
 
+/// Per-row expected upper-layer state checked atomically in `MountMode::Shared`
+/// transactions so disjoint directories/files commit in parallel without
+/// contending on the global head layer sequence, while conflicting updates to
+/// the same inode/dentry/xattr/ACL serialize via CAS retry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SharedRowCheck {
+    Inode {
+        ino: i64,
+        expected: Option<InodeDelta>,
+    },
+    Dentry {
+        parent_ino: i64,
+        name: Vec<u8>,
+        expected: Option<DentryDelta>,
+    },
+    Xattr {
+        ino: i64,
+        name: Vec<u8>,
+        expected: Option<XattrDelta>,
+    },
+    Acl {
+        ino: i64,
+        acl_type: u8,
+        acl_id: i64,
+        expected: Option<AclDelta>,
+    },
+}
+
+/// Conditional commit executed under an active `MountMode::Shared` session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SharedVersionedMutation {
+    pub mutation: VersionedMutation,
+    pub row_checks: Vec<SharedRowCheck>,
+    pub packed_binding: Option<PackedLowerBinding>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct InodeMutation {
     pub guard: HeadGuard,
@@ -764,6 +800,77 @@ pub trait WorkspaceStore: Send + Sync {
         &self,
         workspace_id: WorkspaceId,
     ) -> Result<Vec<SnapshotLease>, WorkspaceError>;
+
+    /// Acquire a concurrent writable session for `MountMode::Shared`.
+    /// Mutually exclusive with any live exclusive `active_lease`.
+    async fn acquire_shared_session(
+        &self,
+        _request: AcquireLease,
+    ) -> Result<SharedMountSessionRecord, WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "shared multi-mount workspace session",
+        ))
+    }
+
+    async fn renew_shared_session(
+        &self,
+        _request: RenewLease,
+    ) -> Result<SharedMountSessionRecord, WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "shared multi-mount workspace session",
+        ))
+    }
+
+    async fn release_shared_session(&self, _request: ReleaseLease) -> Result<(), WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "shared multi-mount workspace session",
+        ))
+    }
+
+    async fn list_shared_sessions(
+        &self,
+        _workspace_id: WorkspaceId,
+    ) -> Result<Vec<SharedMountSessionRecord>, WorkspaceError> {
+        Ok(Vec::new())
+    }
+
+    /// Validate workspace state, writable head, sealed base, and an active
+    /// `MountMode::Shared` session without failing on unrelated peer mutations.
+    async fn validate_shared_read_fence(
+        &self,
+        _guard: HeadGuard,
+        _expected_layers: [LayerRecord; 2],
+    ) -> Result<(), WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "shared multi-mount read fence",
+        ))
+    }
+
+    /// Capture the current writable head and sealed base while authenticating
+    /// an active `MountMode::Shared` session.
+    async fn read_shared_fenced_layers(
+        &self,
+        guard: HeadGuard,
+        base: LayerRecord,
+    ) -> Result<[LayerRecord; 2], WorkspaceError> {
+        let head = self.load_layer(guard.expected_head_layer_id).await?;
+        let layers = [head, base];
+        self.validate_shared_read_fence(guard, layers.clone())
+            .await?;
+        Ok(layers)
+    }
+
+    /// Per-row CAS metadata/extent commit under an active `MountMode::Shared`
+    /// session. Disjoint directories/files commit concurrently without
+    /// contending on `head_layer.next_sequence`.
+    async fn apply_shared_versioned_mutation(
+        &self,
+        _request: SharedVersionedMutation,
+    ) -> Result<MutationResult, WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "shared multi-mount versioned mutation",
+        ))
+    }
 
     async fn get_dentry_deltas(
         &self,

@@ -303,6 +303,14 @@ pub struct MountArgs {
     #[cfg_attr(not(feature = "workspace"), arg(skip))]
     pub workspace_packed_untouched_paths: Option<Vec<String>>,
 
+    /// Workspace mount concurrency mode (`exclusive` default single-writer lease, or `shared` multi-mount).
+    #[cfg_attr(
+        feature = "workspace",
+        arg(long, value_enum, env = "BREWFS_MOUNT_MODE")
+    )]
+    #[cfg_attr(not(feature = "workspace"), arg(skip))]
+    pub mount_mode: Option<WorkspaceMountModeArg>,
+
     /// Directory to mount the filesystem.
     #[arg(value_name = "MOUNT_POINT")]
     pub mount_point: Option<PathBuf>,
@@ -433,6 +441,24 @@ pub struct MountArgs {
 pub enum PackedCacheMode {
     On,
     Off,
+}
+
+#[derive(ValueEnum, Deserialize, Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[serde(rename_all = "lowercase")]
+pub enum WorkspaceMountModeArg {
+    #[default]
+    Exclusive,
+    Shared,
+}
+
+#[cfg(feature = "workspace")]
+impl From<WorkspaceMountModeArg> for crate::workspace::model::MountMode {
+    fn from(value: WorkspaceMountModeArg) -> Self {
+        match value {
+            WorkspaceMountModeArg::Exclusive => Self::Exclusive,
+            WorkspaceMountModeArg::Shared => Self::Shared,
+        }
+    }
 }
 
 #[derive(ValueEnum, Deserialize, Clone, Copy, Debug, Default, Eq, PartialEq)]
@@ -801,6 +827,7 @@ pub struct MountFileConfig {
     pub workspace_untouched_upper_fast_path: Option<bool>,
     pub workspace_packed_untouched_tracker: Option<bool>,
     pub workspace_packed_untouched_paths: Option<Vec<String>>,
+    pub mount_mode: Option<WorkspaceMountModeArg>,
     pub data: Option<DataFileConfig>,
     pub meta: Option<MetaFileConfig>,
     pub layout: Option<LayoutFileConfig>,
@@ -1211,6 +1238,8 @@ pub struct MountConfig {
     pub workspace_untouched_upper_fast_path: Option<bool>,
     pub workspace_packed_untouched_tracker: Option<bool>,
     pub workspace_packed_untouched_paths: Option<Vec<String>>,
+    #[cfg(feature = "workspace")]
+    pub mount_mode: crate::workspace::model::MountMode,
     pub data_backend: DataBackendKind,
     pub data_dir: PathBuf,
     pub s3_bucket: Option<String>,
@@ -1593,6 +1622,12 @@ impl MountConfig {
             workspace_packed_untouched_paths: args
                 .workspace_packed_untouched_paths
                 .or(file_cfg.workspace_packed_untouched_paths),
+            #[cfg(feature = "workspace")]
+            mount_mode: args
+                .mount_mode
+                .or(file_cfg.mount_mode)
+                .unwrap_or(WorkspaceMountModeArg::Exclusive)
+                .into(),
             data_backend,
             data_dir: args
                 .data_dir
@@ -2035,6 +2070,7 @@ mod tests {
             workspace_untouched_upper_fast_path: None,
             workspace_packed_untouched_tracker: None,
             workspace_packed_untouched_paths: None,
+            mount_mode: None,
             mount_point,
             data_backend: None,
             data_dir: None,
@@ -2871,6 +2907,7 @@ mod tests {
             workspace_untouched_upper_fast_path: None,
             workspace_packed_untouched_tracker: None,
             workspace_packed_untouched_paths: None,
+            mount_mode: None,
             mount_point: Some(PathBuf::from("/mnt/slayer")),
             data_backend: None,
             data_dir: None,
@@ -2975,6 +3012,48 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn mount_mode_defaults_to_exclusive_and_accepts_shared_flag_and_yaml() {
+        let cli_default = Cli::parse_from(["brewfs", "mount", "/mnt/default"]);
+        let Command::Mount(args_default) = cli_default.cmd else {
+            panic!("expected mount command");
+        };
+        let cfg_default = MountConfig::from_sources(*args_default).unwrap();
+        assert_eq!(
+            cfg_default.mount_mode,
+            crate::workspace::model::MountMode::Exclusive
+        );
+
+        let cli_shared =
+            Cli::parse_from(["brewfs", "mount", "--mount-mode", "shared", "/mnt/shared"]);
+        let Command::Mount(args_shared) = cli_shared.cmd else {
+            panic!("expected mount command");
+        };
+        let cfg_shared = MountConfig::from_sources(*args_shared).unwrap();
+        assert_eq!(
+            cfg_shared.mount_mode,
+            crate::workspace::model::MountMode::Shared
+        );
+
+        let temp = tempfile::NamedTempFile::new().unwrap();
+        std::fs::write(
+            temp.path(),
+            "mount_point: /mnt/yaml-shared\nmount_mode: shared\n",
+        )
+        .unwrap();
+        let cli_yaml =
+            Cli::parse_from(["brewfs", "mount", "--config", temp.path().to_str().unwrap()]);
+        let Command::Mount(args_yaml) = cli_yaml.cmd else {
+            panic!("expected mount command");
+        };
+        let cfg_yaml = MountConfig::from_sources(*args_yaml).unwrap();
+        assert_eq!(
+            cfg_yaml.mount_mode,
+            crate::workspace::model::MountMode::Shared
+        );
+    }
+
     #[test]
     fn mount_config_defaults_raise_s3_concurrency() {
         let config = MountConfig::from_sources(MountArgs {
@@ -2995,6 +3074,7 @@ mod tests {
             workspace_untouched_upper_fast_path: None,
             workspace_packed_untouched_tracker: None,
             workspace_packed_untouched_paths: None,
+            mount_mode: None,
             mount_point: Some(PathBuf::from("/mnt/slayer")),
             data_backend: None,
             data_dir: None,

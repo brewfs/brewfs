@@ -50,6 +50,7 @@ mod packed_permissions;
 pub mod packed_reader_pins;
 mod packed_writer_authority;
 mod packed_writer_fences;
+mod shared_sessions;
 
 #[cfg(test)]
 mod topology_test_support;
@@ -405,6 +406,7 @@ pub struct KvWorkspaceStore<B> {
         std::sync::OnceLock<Arc<crate::workspace::packed::snapshot::SnapshotMountBudget>>,
     slice_ids: IdBlock,
     bucket_slice_ids: dashmap::DashMap<WorkspaceId, Option<(String, Arc<IdBlock>)>>,
+    layer_seq_ids: dashmap::DashMap<LayerId, Arc<IdBlock>>,
     inode_ids: IdBlock,
     /// Opt-in: a mounted runtime store reserves inode IDs in blocks. Admin,
     /// publication and test stores keep dense one-at-a-time allocation.
@@ -929,6 +931,7 @@ where
             native_auxiliary_budget: std::sync::OnceLock::new(),
             slice_ids: IdBlock::default(),
             bucket_slice_ids: dashmap::DashMap::new(),
+            layer_seq_ids: dashmap::DashMap::new(),
             inode_ids: IdBlock::default(),
             inode_blocks: false,
             committed_head: Arc::default(),
@@ -951,6 +954,7 @@ where
             native_auxiliary_budget: std::sync::OnceLock::new(),
             slice_ids: IdBlock::default(),
             bucket_slice_ids: dashmap::DashMap::new(),
+            layer_seq_ids: dashmap::DashMap::new(),
             inode_ids: IdBlock::default(),
             inode_blocks: false,
             committed_head: Arc::default(),
@@ -1388,6 +1392,7 @@ where
                     || check.key.as_slice() == VOLUME_HEADER_KEY
                     || native_finalization::is_state_key(&check.key)
                     || native_finalization::is_reverse_state_key(&check.key)
+                    || shared_sessions::is_shared_session_key(&check.key)
                 {
                     // These metadata bytes are validated by this same final
                     // CAS; no earlier read grants carrier cleanup authority.
@@ -2808,12 +2813,12 @@ where
             )])
             .map_err(|error| WorkspaceError::InvalidReadPlan(error.to_string()))?;
         let limits = super::kv_backend::KvReadLimits {
-            max_records: 8,
+            max_records: 9,
             max_key_bytes: 256,
             max_value_bytes: 12 << 10,
             max_total_bytes: 128 << 10,
             max_response_bytes: 256 << 10,
-            max_data_requests: 8,
+            max_data_requests: 9,
         };
         // A value conflict invalidates the entire captured authentication packet.
         // Re-read all rows and the live lease deadline within the fixed retry cap.
@@ -2825,6 +2830,7 @@ where
                 packed_current_key(guard.workspace_id),
                 packed_claim_key(guard.workspace_id),
                 packed_history_key(guard.workspace_id, 1),
+                shared_sessions::shared_session_key(guard.workspace_id, guard.lease_id),
             ];
             let (first, now) = self
                 .backend
@@ -2835,8 +2841,17 @@ where
             }
             let workspace: WorkspaceRecord = decode_required(&first[0])?;
             let head: LayerRecord = decode_required(&first[1])?;
-            let lease: SnapshotLease = decode_required(&first[2])?;
-            checked_hot_guard(&workspace, &head, &lease, &guard, now)?;
+            if first[2].is_some() {
+                let lease: SnapshotLease = decode_required(&first[2])?;
+                checked_hot_guard(&workspace, &head, &lease, &guard, now)?;
+            } else {
+                let session = shared_sessions::decode_shared_session(
+                    first[6].as_deref().ok_or(WorkspaceError::Fenced)?,
+                )?;
+                shared_sessions::checked_shared_hot_guard(
+                    &workspace, &head, &session, &guard, now,
+                )?;
+            }
             let Some(current_bytes) = first[3].as_deref() else {
                 return decode_packed_pair(guard.workspace_id, &first[3], &first[4], &first[5]);
             };
@@ -2847,11 +2862,12 @@ where
             let history_index = if record.binding.binding_version == 1 {
                 5
             } else {
+                let idx = keys.len();
                 keys.push(packed_history_key(
                     guard.workspace_id,
                     record.binding.binding_version,
                 ));
-                6
+                idx
             };
             let base_index = keys.len();
             keys.push(hot_layer_key(base_id));
@@ -2866,8 +2882,19 @@ where
             }
             let workspace: WorkspaceRecord = decode_required(&values[0])?;
             let head: LayerRecord = decode_required(&values[1])?;
-            let lease: SnapshotLease = decode_required(&values[2])?;
-            checked_hot_guard(&workspace, &head, &lease, &guard, now)?;
+            let lease_expires_at_ns = if values[2].is_some() {
+                let lease: SnapshotLease = decode_required(&values[2])?;
+                checked_hot_guard(&workspace, &head, &lease, &guard, now)?;
+                lease.expires_at_ns
+            } else {
+                let session = shared_sessions::decode_shared_session(
+                    values[6].as_deref().ok_or(WorkspaceError::Fenced)?,
+                )?;
+                shared_sessions::checked_shared_hot_guard(
+                    &workspace, &head, &session, &guard, now,
+                )?;
+                session.expires_at_ns
+            };
             if head.parent_layer_id != Some(base_id) || values[3] != first[3] {
                 return Err(WorkspaceError::Fenced);
             }
@@ -2917,7 +2944,7 @@ where
                 .backend
                 .authenticate_checks_before_bounded(
                     &checks,
-                    lease.expires_at_ns,
+                    lease_expires_at_ns,
                     authentication_limits,
                 )
                 .await?
@@ -3597,6 +3624,8 @@ where
                     txn.put_lease(stale)?;
                 }
             }
+            self.ensure_no_live_shared_sessions_in_txn(&mut txn, request.workspace_id, now)
+                .await?;
             workspace.active_lease = Some(request.lease_id);
             workspace.updated_at_ns = now;
             let lease = SnapshotLease {
@@ -3818,6 +3847,7 @@ where
                 }
             }
         }
+        count += self.reap_expired_shared_sessions_impl().await?;
         Ok(count)
     }
 
@@ -3829,6 +3859,55 @@ where
         let mut rows: Vec<SnapshotLease> = self.scan(lease_prefix(workspace_id)).await?;
         rows.sort_by_key(|row| (row.created_at_ns, row.lease_id));
         Ok(rows)
+    }
+
+    async fn acquire_shared_session(
+        &self,
+        request: AcquireLease,
+    ) -> Result<crate::workspace::model::SharedMountSessionRecord, WorkspaceError> {
+        self.acquire_shared_session_impl(request).await
+    }
+
+    async fn renew_shared_session(
+        &self,
+        request: RenewLease,
+    ) -> Result<crate::workspace::model::SharedMountSessionRecord, WorkspaceError> {
+        self.renew_shared_session_impl(request).await
+    }
+
+    async fn release_shared_session(&self, request: ReleaseLease) -> Result<(), WorkspaceError> {
+        self.release_shared_session_impl(request).await
+    }
+
+    async fn list_shared_sessions(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<crate::workspace::model::SharedMountSessionRecord>, WorkspaceError> {
+        self.list_shared_sessions_impl(workspace_id).await
+    }
+
+    async fn validate_shared_read_fence(
+        &self,
+        guard: HeadGuard,
+        expected_layers: [LayerRecord; 2],
+    ) -> Result<(), WorkspaceError> {
+        self.validate_shared_read_fence_impl(guard, expected_layers)
+            .await
+    }
+
+    async fn read_shared_fenced_layers(
+        &self,
+        guard: HeadGuard,
+        base: LayerRecord,
+    ) -> Result<[LayerRecord; 2], WorkspaceError> {
+        self.read_shared_fenced_layers_impl(guard, base).await
+    }
+
+    async fn apply_shared_versioned_mutation(
+        &self,
+        request: crate::workspace::catalog::SharedVersionedMutation,
+    ) -> Result<MutationResult, WorkspaceError> {
+        self.apply_shared_versioned_mutation_impl(request).await
     }
 
     async fn get_dentry_deltas(
@@ -4607,6 +4686,13 @@ where
                 }
                 workspace.active_lease = None;
             }
+            self.fence_or_reject_shared_sessions_in_txn(
+                &mut txn,
+                request.workspace_id,
+                now,
+                request.force_fence_lease,
+            )
+            .await?;
             workspace.state = WorkspaceState::Deleting;
             workspace.updated_at_ns = now;
             txn.put_workspace(&workspace)?;
@@ -4730,6 +4816,10 @@ where
         let (packed_roots, _packed_checks, _packed_admissions) =
             self.scan_packed_binding_roots().await?;
         roots.extend(packed_roots);
+        roots.extend(
+            self.shared_session_gc_roots(now_ns, lease_grace_ns, &state.workspaces)
+                .await?,
+        );
         let mut layers = state.layers.into_values().collect::<Vec<_>>();
         layers.sort_by_key(|layer| (layer.created_at_ns, layer.layer_id));
         let mut slice_references = Vec::new();
@@ -4790,33 +4880,65 @@ where
         if request.layer_ids.is_empty() {
             return Ok(());
         }
-        self.update_control_with_packed_roots(true, |state, packed_roots, _| {
-            let lease_cutoff = request
-                .now_ns
-                .saturating_sub(u64_to_i64(request.lease_grace_ns, "lease grace")?);
-            let mut reachable = reachable_layers(state, lease_cutoff);
-            reachable.extend(reachable_from_roots(state, packed_roots.iter().copied()));
-            if request
-                .layer_ids
-                .iter()
-                .any(|layer| reachable.contains(layer))
-            {
-                return Err(WorkspaceError::Busy);
-            }
-            for layer_id in &request.layer_ids {
-                if let Some(layer) = state.layers.get_mut(layer_id) {
-                    if layer.state == LayerState::Deleting {
-                        continue;
+        let shared_entries = self
+            .scan_entries(shared_sessions::SHARED_SESSION_PREFIX.to_vec())
+            .await?;
+        let mut shared_checks = Vec::with_capacity(shared_entries.len());
+        let mut shared_sessions = Vec::with_capacity(shared_entries.len());
+        for entry in shared_entries {
+            shared_sessions.push(shared_sessions::decode_shared_session(&entry.value)?);
+            shared_checks.push(KvCheck {
+                key: entry.key,
+                expected: Some(entry.value),
+            });
+        }
+        self.update_control_with_packed_roots_and_checks(
+            true,
+            &shared_checks,
+            |state, packed_roots, _| {
+                let lease_cutoff = request
+                    .now_ns
+                    .saturating_sub(u64_to_i64(request.lease_grace_ns, "lease grace")?);
+                let mut reachable = reachable_layers(state, lease_cutoff);
+                reachable.extend(reachable_from_roots(state, packed_roots.iter().copied()));
+                let mut shared_roots = BTreeSet::new();
+                for session in &shared_sessions {
+                    let protected = match session.state {
+                        LeaseState::Active | LeaseState::Releasing | LeaseState::Expired => {
+                            session.expires_at_ns > lease_cutoff
+                        }
+                        LeaseState::Released => session.updated_at_ns > lease_cutoff,
+                    };
+                    if protected {
+                        shared_roots.insert(session.base_revision.layer_id);
+                        if let Some(ws) = state.workspaces.get(&session.workspace_id) {
+                            shared_roots.insert(ws.head_layer_id);
+                        }
                     }
-                    if layer.state != LayerState::Sealed {
-                        return Err(WorkspaceError::Busy);
-                    }
-                    layer.state = LayerState::Deleting;
-                    layer.owner_workspace_id = None;
                 }
-            }
-            Ok(())
-        })
+                reachable.extend(reachable_from_roots(state, shared_roots));
+                if request
+                    .layer_ids
+                    .iter()
+                    .any(|layer| reachable.contains(layer))
+                {
+                    return Err(WorkspaceError::Busy);
+                }
+                for layer_id in &request.layer_ids {
+                    if let Some(layer) = state.layers.get_mut(layer_id) {
+                        if layer.state == LayerState::Deleting {
+                            continue;
+                        }
+                        if layer.state != LayerState::Sealed {
+                            return Err(WorkspaceError::Busy);
+                        }
+                        layer.state = LayerState::Deleting;
+                        layer.owner_workspace_id = None;
+                    }
+                }
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -5024,6 +5146,8 @@ where
                 }
             }
         }
+        self.prune_terminal_shared_sessions_impl(now_ns, grace_ns)
+            .await?;
         let journals: Vec<SealJournal> = self.scan(JOURNAL_PREFIX.to_vec()).await?;
         let mut latest = BTreeMap::<WorkspaceId, (i64, JournalId)>::new();
         for journal in &journals {
@@ -9863,4 +9987,8 @@ mod tests {
     include!("kv_store/packed_permission_migration_tests.rs");
     include!("kv_store/native_reverse_migration_tests.rs");
     include!("kv_store/native_directory_cache_tests.rs");
+
+    mod shared_mount_tests {
+        include!("kv_store/shared_mount_tests.rs");
+    }
 }

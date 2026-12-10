@@ -129,6 +129,19 @@ pub trait MetaLayer: Send + Sync {
     /// Do `stat` but bypass the inode cache.
     async fn stat_fresh(&self, ino: i64) -> Result<Option<FileAttr>, MetaError>;
 
+    /// Whether this mount operates in `MountMode::Shared` (multi-FUSE concurrent
+    /// read/write on one workspace), requiring close-to-open validation, bounded
+    /// kernel TTLs, and synchronous flush-on-close.
+    fn shared_multi_mount(&self) -> bool {
+        false
+    }
+
+    /// Fetch fresh attributes together with an optional monotonic data version
+    /// for close-to-open page-cache invalidation checks on `open()`.
+    async fn open_stamp(&self, ino: i64) -> Result<Option<(FileAttr, Option<u64>)>, MetaError> {
+        Ok(self.stat_fresh(ino).await?.map(|attr| (attr, None)))
+    }
+
     /// Permission decisions must use attributes and ACLs from one metadata
     /// commit. Immutable layers can safely compose reads; writable ACL layers
     /// must override this method with a backend snapshot.

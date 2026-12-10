@@ -40,6 +40,7 @@ struct EnumerationView<W> {
     lower: Arc<WorkspacePackedLower>,
     guard: HeadGuard,
     layers: [LayerRecord; 2],
+    mount_mode: super::super::model::MountMode,
     local_namespace: Option<(
         namespace_epoch::NamespaceSnapshot,
         Arc<crate::workspace::lifecycle::LeaseValidity>,
@@ -59,10 +60,17 @@ impl<W: WorkspaceStore + 'static> EnumerationView<W> {
         }
         // The immutable lower needs no binding authentication. The writable
         // head/lease fence (one MGET per page) detects same-epoch upper mutation.
-        self.store
-            .validate_read_fence(self.guard.clone(), self.layers.clone())
-            .await
-            .map_err(workspace_to_meta)
+        if self.mount_mode.is_shared() {
+            self.store
+                .validate_shared_read_fence(self.guard.clone(), self.layers.clone())
+                .await
+                .map_err(workspace_to_meta)
+        } else {
+            self.store
+                .validate_read_fence(self.guard.clone(), self.layers.clone())
+                .await
+                .map_err(workspace_to_meta)
+        }
     }
 }
 
@@ -632,6 +640,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             lower,
             guard,
             layers,
+            mount_mode: self.mount_mode,
             local_namespace,
         };
         view.validate().await?;
@@ -744,10 +753,17 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                 let (guard, layers, _) = fence
                     .as_ref()
                     .ok_or_else(|| MetaError::Internal("packed xattrs missing fence".into()))?;
-                self.store
-                    .validate_read_fence(guard.clone(), layers.clone())
-                    .await
-                    .map_err(workspace_to_meta)?;
+                if self.mount_mode.is_shared() {
+                    self.store
+                        .validate_shared_read_fence(guard.clone(), layers.clone())
+                        .await
+                        .map_err(workspace_to_meta)?;
+                } else {
+                    self.store
+                        .validate_read_fence(guard.clone(), layers.clone())
+                        .await
+                        .map_err(workspace_to_meta)?;
+                }
                 tokio::task::yield_now().await;
             }
             for ordinal in 0..2 {
