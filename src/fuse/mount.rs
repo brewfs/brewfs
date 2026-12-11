@@ -63,12 +63,15 @@ where
     if fs.requires_packed_mutation_drain() {
         options.write_back(false);
     }
-    options.posix_acl(
+    let posix_acl = fs.fuse_posix_acl_setting().unwrap_or(
         fs.meta_layer().posix_acl_capability()
             != crate::meta::layer::PosixAclCapability::Unsupported,
     );
+    options.posix_acl(posix_acl);
     options.dont_mask(
-        fs.meta_layer().posix_acl_capability() == crate::meta::layer::PosixAclCapability::ReadWrite,
+        posix_acl
+            && fs.meta_layer().posix_acl_capability()
+                == crate::meta::layer::PosixAclCapability::ReadWrite,
     );
     options
 }

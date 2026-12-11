@@ -50,6 +50,7 @@ mod packed_permissions;
 pub mod packed_reader_pins;
 mod packed_writer_authority;
 mod packed_writer_fences;
+mod shared_sessions;
 
 #[cfg(test)]
 mod topology_test_support;
@@ -404,7 +405,8 @@ pub struct KvWorkspaceStore<B> {
     native_auxiliary_budget:
         std::sync::OnceLock<Arc<crate::workspace::packed::snapshot::SnapshotMountBudget>>,
     slice_ids: IdBlock,
-    bucket_slice_ids: dashmap::DashMap<WorkspaceId, (String, Arc<IdBlock>)>,
+    bucket_slice_ids: dashmap::DashMap<WorkspaceId, Option<(String, Arc<IdBlock>)>>,
+    layer_seq_ids: dashmap::DashMap<LayerId, Arc<IdBlock>>,
     inode_ids: IdBlock,
     /// Opt-in: a mounted runtime store reserves inode IDs in blocks. Admin,
     /// publication and test stores keep dense one-at-a-time allocation.
@@ -929,6 +931,7 @@ where
             native_auxiliary_budget: std::sync::OnceLock::new(),
             slice_ids: IdBlock::default(),
             bucket_slice_ids: dashmap::DashMap::new(),
+            layer_seq_ids: dashmap::DashMap::new(),
             inode_ids: IdBlock::default(),
             inode_blocks: false,
             committed_head: Arc::default(),
@@ -951,6 +954,7 @@ where
             native_auxiliary_budget: std::sync::OnceLock::new(),
             slice_ids: IdBlock::default(),
             bucket_slice_ids: dashmap::DashMap::new(),
+            layer_seq_ids: dashmap::DashMap::new(),
             inode_ids: IdBlock::default(),
             inode_blocks: false,
             committed_head: Arc::default(),
@@ -1388,6 +1392,7 @@ where
                     || check.key.as_slice() == VOLUME_HEADER_KEY
                     || native_finalization::is_state_key(&check.key)
                     || native_finalization::is_reverse_state_key(&check.key)
+                    || shared_sessions::is_shared_session_key(&check.key)
                 {
                     // These metadata bytes are validated by this same final
                     // CAS; no earlier read grants carrier cleanup authority.
@@ -1543,13 +1548,15 @@ where
     where
         F: FnMut(&mut LayerRecord, &mut Vec<KvWrite>) -> Result<R, WorkspaceError>,
     {
-        self.hot_mutation_for_version(guard, None, operation).await
+        self.hot_mutation_for_version(guard, None, &[], operation)
+            .await
     }
 
     async fn hot_mutation_for_version<R, F>(
         &self,
         guard: &HeadGuard,
         expected: Option<&[LayerRecord; 2]>,
+        derived_keys: &[Vec<u8>],
         mut operation: F,
     ) -> Result<R, WorkspaceError>
     where
@@ -1563,7 +1570,19 @@ where
             if let Some(expected) = expected {
                 keys.push(hot_layer_key(expected[1].layer_id));
             }
-            let (values, now) = self.backend.get_many_with_time(&keys).await?;
+            let mut prefetched = if expected.is_some()
+                && self.inode_blocks
+                && self.backend.supports_timed_point_prefetch()
+            {
+                self.native_commit_view(guard.workspace_id, &keys, derived_keys)
+                    .await?
+            } else {
+                None
+            };
+            let (values, now) = match &mut prefetched {
+                Some(view) => (std::mem::take(&mut view.guard_values), view.now),
+                None => self.backend.get_many_with_time(&keys).await?,
+            };
             let mut values = values.into_iter();
             let workspace_raw = values.next().flatten();
             let layer_raw = values.next().flatten();
@@ -1587,8 +1606,11 @@ where
             }
             let mut writes = Vec::new();
             let result = operation(&mut layer, &mut writes)?;
+            // Versioned mutations already compared both records of the validated
+            // two-layer chain. The commit checks the same sealed base again.
+            let checked_base = expected.map(|layers| &layers[1]);
             let _extent_compaction = self
-                .compact_extent_history(&layer, None, DELTA_SCAN_MAX_ROWS, &mut writes)
+                .compact_extent_history(&layer, checked_base, DELTA_SCAN_MAX_ROWS, &mut writes)
                 .await?;
             writes.push(put(layer_key.clone(), &layer)?);
             let mut checks = vec![
@@ -1611,15 +1633,25 @@ where
                     expected: base_raw,
                 });
             }
-            let _writer = self
-                .prepare_ordinary_writer_checks(guard, &lease, &mut checks)
-                .await?;
+            let (_writer, points) = match prefetched {
+                Some(view) => {
+                    checks.extend(view.checks);
+                    (view.writer, Some(view.derived))
+                }
+                None => (
+                    self.prepare_ordinary_writer_checks(guard, &lease, &mut checks)
+                        .await?,
+                    None,
+                ),
+            };
             let deadline = Some(_writer.deadline.map_or(lease.expires_at_ns, |deadline| {
                 deadline.min(lease.expires_at_ns)
             }));
-            let packet = self
-                .prepare_topology_packet(checks, writes, deadline)
-                .await?;
+            let prepare = self.prepare_topology_packet(checks, writes, deadline);
+            let packet = match points {
+                Some(points) => with_prefetched_points(points, prepare).await?,
+                None => prepare.await?,
+            };
             let committed = match self.commit_prepared_topology_packet(&packet).await {
                 Ok(committed) => committed,
                 // The temporal CAS rejected this packet without writing. Its
@@ -1632,6 +1664,7 @@ where
                 Err(error) => return Err(error),
             };
             if committed {
+                *self.committed_head.lock().unwrap() = Some(layer);
                 return Ok(result);
             }
             tokio::task::yield_now().await;
@@ -2437,6 +2470,66 @@ where
         self.backend.supports_consistent_reads()
     }
 
+    fn single_request_permission_snapshot(&self) -> bool {
+        self.backend.single_request_permission_snapshot()
+    }
+
+    async fn native_lookup_rows(
+        &self,
+        layers: [LayerId; 2],
+        parent: i64,
+        name: &[u8],
+    ) -> Result<Option<NativeLookupRows>, WorkspaceError> {
+        use super::kv_backend::NativeLookupKeys;
+        use crate::meta::posix_acl::{ACCESS_XATTR, DEFAULT_XATTR};
+        let keys = NativeLookupKeys {
+            dentries: layers.map(|layer| dentry_identity_key(layer, parent, name)),
+            layers: layers.map(hot_layer_key),
+            inode_prefixes: layers.map(inode_layer_prefix),
+            xattr_prefixes: layers.map(xattr_layer_prefix),
+            acl_suffixes: [ACCESS_XATTR, DEFAULT_XATTR, b"system.brewfs.acl".as_slice()]
+                .map(|suffix| hex::encode(suffix).into_bytes()),
+            name_len: name.len(),
+        };
+        let Some(values) = self.backend.native_lookup_values(&keys).await? else {
+            return Ok(None);
+        };
+        let mut dentries = Vec::new();
+        for (layer, raw) in layers.into_iter().zip(values.dentries) {
+            if let Some(raw) = raw {
+                let row: DentryDelta = decode(&raw)?;
+                if row.layer_id != layer || row.parent_ino != parent || row.name != name {
+                    return Ok(None);
+                }
+                dentries.push(row);
+            }
+        }
+        let target = values.target.and_then(|(ino, rows)| {
+            let selected = dentries.first()?;
+            if selected.validate().is_err()
+                || selected.op != DentryOp::Put
+                || selected.ino != Some(ino)
+                || selected.entry_type != Some(0)
+            {
+                return None;
+            }
+            // Attribute lookup can still succeed when permission enrichment
+            // is unavailable. Open performs its own permission check.
+            decode_permission_rows(
+                PermissionSnapshotQuery {
+                    layer_ids: layers,
+                    inodes: vec![ino],
+                    dentry: None,
+                },
+                rows,
+                10,
+            )
+            .ok()
+            .map(|snapshot| (ino, snapshot))
+        });
+        Ok(Some(NativeLookupRows { dentries, target }))
+    }
+
     fn supports_packed_permissions(&self) -> bool {
         self.backend.supports_consistent_reads()
     }
@@ -2511,6 +2604,61 @@ where
             .unwrap()
             .take()
             .filter(|record| record.layer_id == head)
+    }
+
+    fn peek_committed_head(&self, head: LayerId) -> Option<LayerRecord> {
+        self.committed_head
+            .lock()
+            .unwrap()
+            .as_ref()
+            .filter(|record| record.layer_id == head)
+            .cloned()
+    }
+
+    async fn sealed_layer_packed_range_untouched(
+        &self,
+        layer_id: LayerId,
+        highest_packed_inode: i64,
+    ) -> Result<bool, WorkspaceError> {
+        if highest_packed_inode < 2 {
+            return Ok(true);
+        }
+        let layer = self.load_layer(layer_id).await?;
+        if layer.state != LayerState::Sealed || layer.parent_layer_id.is_some() {
+            return Ok(false);
+        }
+        let lo_suffix = format!("{}~", ino_component(1));
+        let hi_suffix = format!("{}~", ino_component(highest_packed_inode));
+        let limits = super::kv_backend::KvReadLimits {
+            max_records: 1,
+            max_key_bytes: 1024,
+            max_value_bytes: 128 << 10,
+            max_total_bytes: 160 << 10,
+            max_response_bytes: 192 << 10,
+            max_data_requests: 2,
+        };
+        for prefix in [
+            inode_layer_prefix(layer_id),
+            dentry_layer_prefix(layer_id),
+            xattr_layer_prefix(layer_id),
+            acl_layer_prefix(layer_id),
+            extent_layer_prefix(layer_id),
+        ] {
+            let mut after = prefix.clone();
+            after.extend_from_slice(lo_suffix.as_bytes());
+            let mut upper = prefix.clone();
+            upper.extend_from_slice(hi_suffix.as_bytes());
+            let entries = self
+                .backend
+                .scan_prefix_page_with_byte_limits(&prefix, Some(&after), limits)
+                .await?;
+            if let Some(first) = entries.first()
+                && first.key <= upper
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     async fn validate_inode_read_fence(
@@ -2665,12 +2813,12 @@ where
             )])
             .map_err(|error| WorkspaceError::InvalidReadPlan(error.to_string()))?;
         let limits = super::kv_backend::KvReadLimits {
-            max_records: 8,
+            max_records: 9,
             max_key_bytes: 256,
             max_value_bytes: 12 << 10,
             max_total_bytes: 128 << 10,
             max_response_bytes: 256 << 10,
-            max_data_requests: 8,
+            max_data_requests: 9,
         };
         // A value conflict invalidates the entire captured authentication packet.
         // Re-read all rows and the live lease deadline within the fixed retry cap.
@@ -2682,6 +2830,7 @@ where
                 packed_current_key(guard.workspace_id),
                 packed_claim_key(guard.workspace_id),
                 packed_history_key(guard.workspace_id, 1),
+                shared_sessions::shared_session_key(guard.workspace_id, guard.lease_id),
             ];
             let (first, now) = self
                 .backend
@@ -2692,8 +2841,17 @@ where
             }
             let workspace: WorkspaceRecord = decode_required(&first[0])?;
             let head: LayerRecord = decode_required(&first[1])?;
-            let lease: SnapshotLease = decode_required(&first[2])?;
-            checked_hot_guard(&workspace, &head, &lease, &guard, now)?;
+            if first[2].is_some() {
+                let lease: SnapshotLease = decode_required(&first[2])?;
+                checked_hot_guard(&workspace, &head, &lease, &guard, now)?;
+            } else {
+                let session = shared_sessions::decode_shared_session(
+                    first[6].as_deref().ok_or(WorkspaceError::Fenced)?,
+                )?;
+                shared_sessions::checked_shared_hot_guard(
+                    &workspace, &head, &session, &guard, now,
+                )?;
+            }
             let Some(current_bytes) = first[3].as_deref() else {
                 return decode_packed_pair(guard.workspace_id, &first[3], &first[4], &first[5]);
             };
@@ -2704,11 +2862,12 @@ where
             let history_index = if record.binding.binding_version == 1 {
                 5
             } else {
+                let idx = keys.len();
                 keys.push(packed_history_key(
                     guard.workspace_id,
                     record.binding.binding_version,
                 ));
-                6
+                idx
             };
             let base_index = keys.len();
             keys.push(hot_layer_key(base_id));
@@ -2723,8 +2882,19 @@ where
             }
             let workspace: WorkspaceRecord = decode_required(&values[0])?;
             let head: LayerRecord = decode_required(&values[1])?;
-            let lease: SnapshotLease = decode_required(&values[2])?;
-            checked_hot_guard(&workspace, &head, &lease, &guard, now)?;
+            let lease_expires_at_ns = if values[2].is_some() {
+                let lease: SnapshotLease = decode_required(&values[2])?;
+                checked_hot_guard(&workspace, &head, &lease, &guard, now)?;
+                lease.expires_at_ns
+            } else {
+                let session = shared_sessions::decode_shared_session(
+                    values[6].as_deref().ok_or(WorkspaceError::Fenced)?,
+                )?;
+                shared_sessions::checked_shared_hot_guard(
+                    &workspace, &head, &session, &guard, now,
+                )?;
+                session.expires_at_ns
+            };
             if head.parent_layer_id != Some(base_id) || values[3] != first[3] {
                 return Err(WorkspaceError::Fenced);
             }
@@ -2774,7 +2944,7 @@ where
                 .backend
                 .authenticate_checks_before_bounded(
                     &checks,
-                    lease.expires_at_ns,
+                    lease_expires_at_ns,
                     authentication_limits,
                 )
                 .await?
@@ -3217,12 +3387,18 @@ where
         if name != "slice" {
             return self.allocate_id(name).await;
         }
-        if let Some(id) = self
-            .bucket_slice_ids
-            .get(&workspace_id)
-            .and_then(|entry| entry.value().1.take())
-        {
-            return Ok(id);
+        if let Some(entry) = self.bucket_slice_ids.get(&workspace_id) {
+            match entry.value() {
+                Some((_, ids)) => {
+                    if let Some(id) = ids.take() {
+                        return Ok(id);
+                    }
+                }
+                None => {
+                    drop(entry);
+                    return self.allocate_id(name).await;
+                }
+            }
         }
         // Share admission with legacy slice refills, including the initial
         // workspace lookup. Recheck the cache/range after waiting: a peer may
@@ -3233,17 +3409,23 @@ where
             .get(&workspace_id)
             .map(|entry| entry.clone());
         let (bucket, ids) = match cached {
-            Some(cached) => cached,
+            Some(Some(cached)) => cached,
+            Some(None) => {
+                drop(_refill);
+                return self.allocate_id(name).await;
+            }
             None => {
                 let workspace = self.load_workspace(workspace_id).await?;
                 let Some(bucket) = workspace.upper_bucket else {
+                    self.bucket_slice_ids.entry(workspace_id).or_insert(None);
                     drop(_refill);
                     return self.allocate_id(name).await;
                 };
                 self.bucket_slice_ids
                     .entry(workspace_id)
-                    .or_insert_with(|| (bucket, Arc::new(IdBlock::default())))
+                    .or_insert_with(|| Some((bucket, Arc::new(IdBlock::default()))))
                     .clone()
+                    .expect("just inserted Some upper bucket")
             }
         };
         if let Some(id) = ids.take() {
@@ -3254,6 +3436,33 @@ where
             .await?;
         ids.refill(first + 1, SLICE_ID_BLOCK - 1);
         Ok(first)
+    }
+
+    async fn seed_slice_allocator_floor(&self, floor: i64) -> Result<(), WorkspaceError> {
+        if floor <= 1 {
+            return Ok(());
+        }
+        let key = hot_allocator_key("slice");
+        for _ in 0..CAS_MAX_RETRIES {
+            let (raw, value) = self.load_hot::<i64>(key.clone()).await?;
+            let current = value.unwrap_or(1);
+            if current >= floor {
+                return Ok(());
+            }
+            let writes = [put(key.clone(), &floor)?];
+            let checks = [KvCheck {
+                key: key.clone(),
+                expected: raw,
+            }];
+            let packet = self
+                .prepare_topology_envelope(checks.to_vec(), writes.to_vec(), None)
+                .await?;
+            if self.commit_prepared_topology_packet(&packet).await? {
+                return Ok(());
+            }
+            tokio::task::yield_now().await;
+        }
+        Err(WorkspaceError::Busy)
     }
 
     async fn create_volume_root(
@@ -3415,6 +3624,8 @@ where
                     txn.put_lease(stale)?;
                 }
             }
+            self.ensure_no_live_shared_sessions_in_txn(&mut txn, request.workspace_id, now)
+                .await?;
             workspace.active_lease = Some(request.lease_id);
             workspace.updated_at_ns = now;
             let lease = SnapshotLease {
@@ -3636,6 +3847,7 @@ where
                 }
             }
         }
+        count += self.reap_expired_shared_sessions_impl().await?;
         Ok(count)
     }
 
@@ -3647,6 +3859,55 @@ where
         let mut rows: Vec<SnapshotLease> = self.scan(lease_prefix(workspace_id)).await?;
         rows.sort_by_key(|row| (row.created_at_ns, row.lease_id));
         Ok(rows)
+    }
+
+    async fn acquire_shared_session(
+        &self,
+        request: AcquireLease,
+    ) -> Result<crate::workspace::model::SharedMountSessionRecord, WorkspaceError> {
+        self.acquire_shared_session_impl(request).await
+    }
+
+    async fn renew_shared_session(
+        &self,
+        request: RenewLease,
+    ) -> Result<crate::workspace::model::SharedMountSessionRecord, WorkspaceError> {
+        self.renew_shared_session_impl(request).await
+    }
+
+    async fn release_shared_session(&self, request: ReleaseLease) -> Result<(), WorkspaceError> {
+        self.release_shared_session_impl(request).await
+    }
+
+    async fn list_shared_sessions(
+        &self,
+        workspace_id: WorkspaceId,
+    ) -> Result<Vec<crate::workspace::model::SharedMountSessionRecord>, WorkspaceError> {
+        self.list_shared_sessions_impl(workspace_id).await
+    }
+
+    async fn validate_shared_read_fence(
+        &self,
+        guard: HeadGuard,
+        expected_layers: [LayerRecord; 2],
+    ) -> Result<(), WorkspaceError> {
+        self.validate_shared_read_fence_impl(guard, expected_layers)
+            .await
+    }
+
+    async fn read_shared_fenced_layers(
+        &self,
+        guard: HeadGuard,
+        base: LayerRecord,
+    ) -> Result<[LayerRecord; 2], WorkspaceError> {
+        self.read_shared_fenced_layers_impl(guard, base).await
+    }
+
+    async fn apply_shared_versioned_mutation(
+        &self,
+        request: crate::workspace::catalog::SharedVersionedMutation,
+    ) -> Result<MutationResult, WorkspaceError> {
+        self.apply_shared_versioned_mutation_impl(request).await
     }
 
     async fn get_dentry_deltas(
@@ -3782,77 +4043,7 @@ where
             }
         }
         let raw = self.backend.get_many_consistent(&keys).await?;
-        if raw.len() != keys.len() {
-            return Err(WorkspaceError::CorruptMetadata(
-                "permission snapshot response length mismatch".into(),
-            ));
-        }
-        let mut raw = raw.into_iter();
-        let head: LayerRecord = raw
-            .next()
-            .flatten()
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .ok_or(WorkspaceError::LayerNotFound(request.layer_ids[0]))?;
-        let base: LayerRecord = raw
-            .next()
-            .flatten()
-            .as_deref()
-            .map(decode)
-            .transpose()?
-            .ok_or(WorkspaceError::LayerNotFound(request.layer_ids[1]))?;
-        let layers = [head, base];
-        validate_permission_layers(&layers)?;
-        if [layers[0].layer_id, layers[1].layer_id] != request.layer_ids {
-            return Err(WorkspaceError::CorruptMetadata(
-                "permission snapshot layer identity mismatch".into(),
-            ));
-        }
-        let mut snapshot = PermissionSnapshot {
-            layers,
-            inodes: Vec::new(),
-            xattrs: Vec::new(),
-            dentries: Vec::new(),
-        };
-        for ino in request.inodes {
-            for layer in request.layer_ids {
-                if let Some(value) = raw.next().flatten() {
-                    let row: InodeDelta = decode(&value)?;
-                    if row.layer_id != layer || row.ino != ino {
-                        return Err(WorkspaceError::CorruptMetadata(
-                            "permission inode identity mismatch".into(),
-                        ));
-                    }
-                    snapshot.inodes.push(row);
-                }
-                for name in [ACCESS_XATTR, DEFAULT_XATTR, b"system.brewfs.acl".as_slice()] {
-                    if let Some(value) = raw.next().flatten() {
-                        let row: XattrDelta = decode(&value)?;
-                        if row.layer_id != layer || row.ino != ino || row.name != name {
-                            return Err(WorkspaceError::CorruptMetadata(
-                                "permission xattr identity mismatch".into(),
-                            ));
-                        }
-                        snapshot.xattrs.push(row);
-                    }
-                }
-            }
-        }
-        if let Some((parent, name)) = request.dentry {
-            for layer in request.layer_ids {
-                if let Some(value) = raw.next().flatten() {
-                    let row: DentryDelta = decode(&value)?;
-                    if row.layer_id != layer || row.parent_ino != parent || row.name != name {
-                        return Err(WorkspaceError::CorruptMetadata(
-                            "permission dentry identity mismatch".into(),
-                        ));
-                    }
-                    snapshot.dentries.push(row);
-                }
-            }
-        }
-        Ok(snapshot)
+        decode_permission_rows(request, raw, keys.len())
     }
 
     async fn apply_permission_mutation(
@@ -3923,6 +4114,7 @@ where
         self.hot_mutation_for_version(
             &request.guard,
             Some(&request.expected_layers),
+            &[],
             |layer, writes| {
                 let range = allocate_layer_sequences(layer, count)?
                     .expect("permission mutation has records");
@@ -3959,9 +4151,18 @@ where
         request: VersionedMutation,
     ) -> Result<MutationResult, WorkspaceError> {
         let count = request.validate()?;
+        let derived = if self.inode_blocks
+            && self.backend.supports_timed_point_prefetch()
+            && request.extents.len() <= 16
+        {
+            packed_permissions::derived_prefetch_keys(&request, 16)
+        } else {
+            Vec::new()
+        };
         self.hot_mutation_for_version(
             &request.guard,
             Some(&request.expected_layers),
+            &derived,
             |layer, writes| {
                 let Some((first, last)) = allocate_layer_sequences(layer, count)? else {
                     return Ok(MutationResult {
@@ -4042,7 +4243,14 @@ where
         &self,
         request: ExtentQuery,
     ) -> Result<Vec<DataExtentDelta>, WorkspaceError> {
-        self.read_extent_deltas_consistent(request).await
+        self.read_extent_deltas_consistent(request, false).await
+    }
+
+    async fn get_small_file_extents(
+        &self,
+        request: ExtentQuery,
+    ) -> Result<Vec<DataExtentDelta>, WorkspaceError> {
+        self.read_extent_deltas_consistent(request, true).await
     }
 
     async fn get_xattr_deltas(
@@ -4478,6 +4686,13 @@ where
                 }
                 workspace.active_lease = None;
             }
+            self.fence_or_reject_shared_sessions_in_txn(
+                &mut txn,
+                request.workspace_id,
+                now,
+                request.force_fence_lease,
+            )
+            .await?;
             workspace.state = WorkspaceState::Deleting;
             workspace.updated_at_ns = now;
             txn.put_workspace(&workspace)?;
@@ -4601,6 +4816,10 @@ where
         let (packed_roots, _packed_checks, _packed_admissions) =
             self.scan_packed_binding_roots().await?;
         roots.extend(packed_roots);
+        roots.extend(
+            self.shared_session_gc_roots(now_ns, lease_grace_ns, &state.workspaces)
+                .await?,
+        );
         let mut layers = state.layers.into_values().collect::<Vec<_>>();
         layers.sort_by_key(|layer| (layer.created_at_ns, layer.layer_id));
         let mut slice_references = Vec::new();
@@ -4661,33 +4880,65 @@ where
         if request.layer_ids.is_empty() {
             return Ok(());
         }
-        self.update_control_with_packed_roots(true, |state, packed_roots, _| {
-            let lease_cutoff = request
-                .now_ns
-                .saturating_sub(u64_to_i64(request.lease_grace_ns, "lease grace")?);
-            let mut reachable = reachable_layers(state, lease_cutoff);
-            reachable.extend(reachable_from_roots(state, packed_roots.iter().copied()));
-            if request
-                .layer_ids
-                .iter()
-                .any(|layer| reachable.contains(layer))
-            {
-                return Err(WorkspaceError::Busy);
-            }
-            for layer_id in &request.layer_ids {
-                if let Some(layer) = state.layers.get_mut(layer_id) {
-                    if layer.state == LayerState::Deleting {
-                        continue;
+        let shared_entries = self
+            .scan_entries(shared_sessions::SHARED_SESSION_PREFIX.to_vec())
+            .await?;
+        let mut shared_checks = Vec::with_capacity(shared_entries.len());
+        let mut shared_sessions = Vec::with_capacity(shared_entries.len());
+        for entry in shared_entries {
+            shared_sessions.push(shared_sessions::decode_shared_session(&entry.value)?);
+            shared_checks.push(KvCheck {
+                key: entry.key,
+                expected: Some(entry.value),
+            });
+        }
+        self.update_control_with_packed_roots_and_checks(
+            true,
+            &shared_checks,
+            |state, packed_roots, _| {
+                let lease_cutoff = request
+                    .now_ns
+                    .saturating_sub(u64_to_i64(request.lease_grace_ns, "lease grace")?);
+                let mut reachable = reachable_layers(state, lease_cutoff);
+                reachable.extend(reachable_from_roots(state, packed_roots.iter().copied()));
+                let mut shared_roots = BTreeSet::new();
+                for session in &shared_sessions {
+                    let protected = match session.state {
+                        LeaseState::Active | LeaseState::Releasing | LeaseState::Expired => {
+                            session.expires_at_ns > lease_cutoff
+                        }
+                        LeaseState::Released => session.updated_at_ns > lease_cutoff,
+                    };
+                    if protected {
+                        shared_roots.insert(session.base_revision.layer_id);
+                        if let Some(ws) = state.workspaces.get(&session.workspace_id) {
+                            shared_roots.insert(ws.head_layer_id);
+                        }
                     }
-                    if layer.state != LayerState::Sealed {
-                        return Err(WorkspaceError::Busy);
-                    }
-                    layer.state = LayerState::Deleting;
-                    layer.owner_workspace_id = None;
                 }
-            }
-            Ok(())
-        })
+                reachable.extend(reachable_from_roots(state, shared_roots));
+                if request
+                    .layer_ids
+                    .iter()
+                    .any(|layer| reachable.contains(layer))
+                {
+                    return Err(WorkspaceError::Busy);
+                }
+                for layer_id in &request.layer_ids {
+                    if let Some(layer) = state.layers.get_mut(layer_id) {
+                        if layer.state == LayerState::Deleting {
+                            continue;
+                        }
+                        if layer.state != LayerState::Sealed {
+                            return Err(WorkspaceError::Busy);
+                        }
+                        layer.state = LayerState::Deleting;
+                        layer.owner_workspace_id = None;
+                    }
+                }
+                Ok(())
+            },
+        )
         .await
     }
 
@@ -4895,6 +5146,8 @@ where
                 }
             }
         }
+        self.prune_terminal_shared_sessions_impl(now_ns, grace_ns)
+            .await?;
         let journals: Vec<SealJournal> = self.scan(JOURNAL_PREFIX.to_vec()).await?;
         let mut latest = BTreeMap::<WorkspaceId, (i64, JournalId)>::new();
         for journal in &journals {
@@ -5990,6 +6243,85 @@ fn dentry_identity_key(layer: LayerId, parent_ino: i64, name: &[u8]) -> Vec<u8> 
     key
 }
 
+fn decode_permission_rows(
+    request: PermissionSnapshotQuery,
+    raw: Vec<Option<Vec<u8>>>,
+    expected_count: usize,
+) -> Result<PermissionSnapshot, WorkspaceError> {
+    use crate::meta::posix_acl::{ACCESS_XATTR, DEFAULT_XATTR};
+    if raw.len() != expected_count {
+        return Err(WorkspaceError::CorruptMetadata(
+            "permission snapshot response length mismatch".into(),
+        ));
+    }
+    let mut raw = raw.into_iter();
+    let head: LayerRecord = raw
+        .next()
+        .flatten()
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .ok_or(WorkspaceError::LayerNotFound(request.layer_ids[0]))?;
+    let base: LayerRecord = raw
+        .next()
+        .flatten()
+        .as_deref()
+        .map(decode)
+        .transpose()?
+        .ok_or(WorkspaceError::LayerNotFound(request.layer_ids[1]))?;
+    let layers = [head, base];
+    validate_permission_layers(&layers)?;
+    if [layers[0].layer_id, layers[1].layer_id] != request.layer_ids {
+        return Err(WorkspaceError::CorruptMetadata(
+            "permission snapshot layer identity mismatch".into(),
+        ));
+    }
+    let mut snapshot = PermissionSnapshot {
+        layers,
+        inodes: Vec::new(),
+        xattrs: Vec::new(),
+        dentries: Vec::new(),
+    };
+    for ino in request.inodes {
+        for layer in request.layer_ids {
+            if let Some(value) = raw.next().flatten() {
+                let row: InodeDelta = decode(&value)?;
+                if row.layer_id != layer || row.ino != ino {
+                    return Err(WorkspaceError::CorruptMetadata(
+                        "permission inode identity mismatch".into(),
+                    ));
+                }
+                snapshot.inodes.push(row);
+            }
+            for name in [ACCESS_XATTR, DEFAULT_XATTR, b"system.brewfs.acl".as_slice()] {
+                if let Some(value) = raw.next().flatten() {
+                    let row: XattrDelta = decode(&value)?;
+                    if row.layer_id != layer || row.ino != ino || row.name != name {
+                        return Err(WorkspaceError::CorruptMetadata(
+                            "permission xattr identity mismatch".into(),
+                        ));
+                    }
+                    snapshot.xattrs.push(row);
+                }
+            }
+        }
+    }
+    if let Some((parent, name)) = request.dentry {
+        for layer in request.layer_ids {
+            if let Some(value) = raw.next().flatten() {
+                let row: DentryDelta = decode(&value)?;
+                if row.layer_id != layer || row.parent_ino != parent || row.name != name {
+                    return Err(WorkspaceError::CorruptMetadata(
+                        "permission dentry identity mismatch".into(),
+                    ));
+                }
+                snapshot.dentries.push(row);
+            }
+        }
+    }
+    Ok(snapshot)
+}
+
 fn inode_layer_prefix(layer: LayerId) -> Vec<u8> {
     format!("delta/inode/{}/", id_component(layer)).into_bytes()
 }
@@ -6244,6 +6576,8 @@ mod tests {
         mutate_on_timed_read: Arc<Mutex<Vec<KvWrite>>>,
         mutate_on_bounded_read_key: Arc<Mutex<Option<Vec<u8>>>>,
         mutate_after_extent_page: Arc<Mutex<Vec<KvWrite>>>,
+        short_scan_end: Arc<std::sync::atomic::AtomicBool>,
+        test_scan_page_cap: Arc<AtomicU64>,
     }
 
     // Each simulated catalog/process owns one explicit test mount ledger.
@@ -6378,6 +6712,9 @@ mod tests {
     impl WorkspaceKvBackend for MemoryBackend {
         fn supports_consistent_reads(&self) -> bool {
             true
+        }
+        fn short_scan_page_is_end(&self) -> bool {
+            self.short_scan_end.load(Ordering::SeqCst)
         }
         fn name(&self) -> &'static str {
             "workspace-memory-test"
@@ -6549,12 +6886,19 @@ mod tests {
         ) -> Result<Vec<KvEntry>, WorkspaceError> {
             limits.validate_scan_page(prefix, after)?;
             let mut records = self.records.lock().await;
+            let requested_page = limits.max_records.min(limits.max_data_requests);
+            let test_page_cap = self.test_scan_page_cap.load(Ordering::SeqCst) as usize;
+            let page_limit = if test_page_cap == 0 {
+                requested_page
+            } else {
+                requested_page.min(test_page_cap)
+            };
             let selected = || {
                 records
                     .range(prefix.to_vec()..)
                     .take_while(|(key, _)| key.starts_with(prefix))
                     .filter(|(key, _)| after.is_none_or(|after| key.as_slice() > after))
-                    .take(limits.max_records.min(limits.max_data_requests))
+                    .take(page_limit)
             };
             let mut total = 0usize;
             let mut response = 16usize;
@@ -9368,6 +9712,240 @@ mod tests {
     }
 
     #[tokio::test]
+    #[ignore = "requires BREWFS_TEST_REDIS_URL"]
+    async fn redis_native_commit_view_fences_writer_changes_in_exact_cas() {
+        let url = std::env::var("BREWFS_TEST_REDIS_URL")
+            .expect("BREWFS_TEST_REDIS_URL must point at an isolated Redis");
+        let namespace = format!("test{}", Uuid::now_v7().simple());
+        let backend_a = RedisWorkspaceBackend::connect(&url, &namespace)
+            .await
+            .unwrap();
+        let backend_b = RedisWorkspaceBackend::connect(&url, &namespace)
+            .await
+            .unwrap();
+        let store = KvWorkspaceStore::new(backend_a)
+            .with_inode_id_blocks()
+            .with_packed_reader_pin_budget(
+                crate::workspace::packed::snapshot::SnapshotMountBudget::defaults(),
+            );
+        store.initialize_workspace_schema().await.unwrap();
+        let mut request = create_request(0);
+        if cfg!(feature = "native-packed-base") {
+            request.volume_format = "native-workspace".into();
+            request.schema_version = 2;
+        }
+        let workspace = store.create_volume_root(request).await.unwrap();
+        let lease = store
+            .acquire_lease(AcquireLease {
+                workspace_id: workspace.workspace_id,
+                lease_id: LeaseId::new(),
+                holder_generation: 1,
+                ttl_ns: 120_000_000_000,
+            })
+            .await
+            .unwrap();
+        let guard = HeadGuard {
+            workspace_id: workspace.workspace_id,
+            expected_head_layer_id: workspace.head_layer_id,
+            expected_head_epoch: workspace.head_epoch,
+            lease_id: lease.lease_id,
+            holder_generation: lease.holder_generation,
+        };
+        let chain = store
+            .load_layer_chain(workspace.head_layer_id)
+            .await
+            .unwrap();
+        assert_eq!(chain.len(), 2);
+        let expected_layers = [chain[0].clone(), chain[1].clone()];
+        assert_eq!(expected_layers[1].state, LayerState::Sealed);
+
+        let derived_key = b"native-test/derived-row".to_vec();
+        let derived_value = b"derived-before-cas".to_vec();
+        assert!(
+            store
+                .backend
+                .compare_and_swap(
+                    &[],
+                    &[KvWrite::Put {
+                        key: derived_key.clone(),
+                        value: derived_value.clone(),
+                    }],
+                )
+                .await
+                .unwrap()
+        );
+
+        let guard_keys = vec![
+            hot_workspace_key(workspace.workspace_id),
+            hot_layer_key(guard.expected_head_layer_id),
+            hot_lease_key(workspace.workspace_id, guard.lease_id),
+            hot_layer_key(expected_layers[1].layer_id),
+        ];
+        let derived_keys = vec![derived_key.clone()];
+        let checks_from_view = |view: packed_writer_fences::NativeCommitView| {
+            let writer = view.writer;
+            let mut checks = guard_keys
+                .iter()
+                .cloned()
+                .zip(view.guard_values)
+                .map(|(key, expected)| KvCheck { key, expected })
+                .collect::<Vec<_>>();
+            checks.extend(view.checks);
+            checks.extend(
+                view.derived
+                    .into_iter()
+                    .map(|(key, expected)| KvCheck { key, expected }),
+            );
+            (checks, writer)
+        };
+        let has_check = |checks: &[KvCheck], key: &[u8], expected: Option<&[u8]>| {
+            checks
+                .iter()
+                .any(|check| check.key.as_slice() == key && check.expected.as_deref() == expected)
+        };
+        let control = store.backend.get(CONTROL_KEY).await.unwrap();
+        assert!(control.is_some());
+        let base_raw = Some(encode(&expected_layers[1]).unwrap());
+        let absence_keys = [
+            packed_current_key(workspace.workspace_id),
+            packed_claim_key(workspace.workspace_id),
+            packed_history_key(workspace.workspace_id, 1),
+            packed_writer_authority::packed_writer_key(workspace.workspace_id),
+        ];
+        let assert_native_packet = |checks: &[KvCheck]| {
+            for key in &absence_keys {
+                assert!(
+                    has_check(checks, key, None),
+                    "missing packed absence: {key:?}"
+                );
+            }
+            assert_eq!(
+                checks
+                    .iter()
+                    .filter(|check| absence_keys.contains(&check.key))
+                    .count(),
+                absence_keys.len()
+            );
+            assert!(has_check(checks, CONTROL_KEY, control.as_deref()));
+            assert!(has_check(checks, &guard_keys[3], base_raw.as_deref(),));
+            assert!(has_check(
+                checks,
+                &derived_key,
+                Some(derived_value.as_slice()),
+            ));
+        };
+
+        let view = store
+            .native_commit_view(workspace.workspace_id, &guard_keys, &derived_keys)
+            .await
+            .unwrap()
+            .expect("bounded Native commit view should be available");
+        assert_eq!(view.guard_values.len(), guard_keys.len());
+        assert!(view.now > 0);
+        assert_eq!(
+            view.derived.get(&derived_key),
+            Some(&Some(derived_value.clone()))
+        );
+        let (mut checks, _writer) = checks_from_view(view);
+        let target_key =
+            format!("native-test/{}/commit-target", workspace.workspace_id).into_bytes();
+        checks.push(KvCheck {
+            key: target_key.clone(),
+            expected: None,
+        });
+        assert_native_packet(&checks);
+
+        let writer_key = absence_keys[3].clone();
+        let race_value = b"writer-registered-after-snapshot".to_vec();
+        assert!(
+            backend_b
+                .compare_and_swap(
+                    &[],
+                    &[KvWrite::Put {
+                        key: writer_key.clone(),
+                        value: race_value.clone(),
+                    }],
+                )
+                .await
+                .unwrap()
+        );
+        assert!(
+            !store
+                .backend
+                .compare_and_swap_before(
+                    &checks,
+                    &[KvWrite::Put {
+                        key: target_key.clone(),
+                        value: b"must-not-commit".to_vec(),
+                    }],
+                    lease.expires_at_ns,
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(store.backend.get(&target_key).await.unwrap(), None);
+        drop(_writer);
+        assert!(
+            store
+                .native_commit_view(workspace.workspace_id, &guard_keys, &derived_keys)
+                .await
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store.backend.get(&derived_key).await.unwrap(),
+            Some(derived_value.clone())
+        );
+        assert!(
+            backend_b
+                .compare_and_swap(
+                    &[KvCheck {
+                        key: writer_key.clone(),
+                        expected: Some(race_value),
+                    }],
+                    &[KvWrite::Delete { key: writer_key }],
+                )
+                .await
+                .unwrap()
+        );
+
+        let view = store
+            .native_commit_view(workspace.workspace_id, &guard_keys, &derived_keys)
+            .await
+            .unwrap()
+            .expect("unchanged ordinary Native view should be available");
+        assert_eq!(view.guard_values.len(), guard_keys.len());
+        assert_eq!(
+            view.derived.get(&derived_key),
+            Some(&Some(derived_value.clone()))
+        );
+        let (mut checks, _writer) = checks_from_view(view);
+        checks.push(KvCheck {
+            key: target_key.clone(),
+            expected: None,
+        });
+        assert_native_packet(&checks);
+        assert!(
+            store
+                .backend
+                .compare_and_swap_before(
+                    &checks,
+                    &[KvWrite::Put {
+                        key: target_key.clone(),
+                        value: b"committed-under-unchanged-view".to_vec(),
+                    }],
+                    lease.expires_at_ns,
+                )
+                .await
+                .unwrap()
+        );
+        assert_eq!(
+            store.backend.get(&target_key).await.unwrap(),
+            Some(b"committed-under-unchanged-view".to_vec())
+        );
+    }
+
+    #[tokio::test]
     async fn ordinary_native_sequence_write_keeps_catalog_header_and_root_epoch() {
         let (store, _, _, guard) = initialized().await;
         let header = store.backend.get(CONTROL_KEY).await.unwrap();
@@ -9408,4 +9986,9 @@ mod tests {
     include!("kv_store/public_sidecar_migration_tests.rs");
     include!("kv_store/packed_permission_migration_tests.rs");
     include!("kv_store/native_reverse_migration_tests.rs");
+    include!("kv_store/native_directory_cache_tests.rs");
+
+    mod shared_mount_tests {
+        include!("kv_store/shared_mount_tests.rs");
+    }
 }

@@ -151,7 +151,10 @@ pub(super) fn clip_read_plan(
             },
         });
     }
-    Ok(ResolvedReadPlan { segments })
+    Ok(ResolvedReadPlan {
+        segments,
+        parent_cache: plan.parent_cache.clone(),
+    })
 }
 
 #[cfg(test)]
@@ -174,6 +177,7 @@ mod tests {
 
     fn plan(slice_id: u64) -> ResolvedReadPlan {
         ResolvedReadPlan {
+            parent_cache: None,
             segments: vec![ReadPlanSegment::Data {
                 logical_offset: 0,
                 length: 1,
@@ -236,6 +240,7 @@ mod tests {
         let cache = WorkspaceResolverCache::with_capacity(4);
         let cache_key = key(WorkspaceId::new(), 7, 0);
         let fragmented = ResolvedReadPlan {
+            parent_cache: None,
             segments: (0..4)
                 .map(|offset| ReadPlanSegment::Data {
                     logical_offset: offset,

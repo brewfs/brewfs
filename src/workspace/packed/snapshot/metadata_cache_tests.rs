@@ -492,3 +492,110 @@ async fn sequential_smallfile_directory_scan_defers_payloads_until_read() {
         "demand reads still retain complete inline groups"
     );
 }
+
+#[tokio::test]
+async fn random_smallfile_warm_scan_retains_group_metadata_above_8mib() {
+    let objects = tempfile::tempdir().unwrap();
+    let scratch = tempfile::tempdir().unwrap();
+    let gets = Arc::new(AtomicUsize::new(0));
+    let client = ObjectClient::new(CountingBackend {
+        inner: LocalFsBackend::new(objects.path()),
+        gets: gets.clone(),
+        corrupt_payload: Arc::new(AtomicBool::new(false)),
+    });
+    let options = SnapshotProducerOptions {
+        snapshot_id: [1; 32],
+        root_dir_key: [2; 32],
+        root_inode: 1,
+        profile: AccessProfile::RandomSmallFile,
+        size_classes: SizeClassTable::default(),
+        build_policy: SnapshotBuildPolicy {
+            frames: SnapshotFramePolicy::Static256Kib,
+            inline_data: false,
+            p90: None,
+        },
+        metadata_codec: PackedCodec::Raw,
+        data_codec: PackedCodec::Raw,
+    };
+    let mut producer = SnapshotProducer::new(
+        client.clone(),
+        scratch.path(),
+        "random-group-meta-cache".into(),
+        options.clone(),
+    )
+    .await
+    .unwrap();
+    let groups = 60u64;
+    let files_per_group = 256u64;
+    for g in 0..groups {
+        let files = (0..files_per_group)
+            .map(|i| {
+                let idx = g * files_per_group + i;
+                PackedFileInput {
+                    name: format!("g{g:04}_{i:04}_{}", "x".repeat(160)).into_bytes(),
+                    inode: idx + 2,
+                    kind: 1,
+                    mode: 0o100644,
+                    uid: 0,
+                    gid: 0,
+                    rdev: 0,
+                    nlink: 1,
+                    atime_ns: 0,
+                    mtime_ns: 0,
+                    ctime_ns: 0,
+                    flags: 0,
+                    data: vec![0x33; 64],
+                }
+            })
+            .collect();
+        let (group, frames) = pack_group_files_with_policy(
+            g + 1,
+            [2; 32],
+            files,
+            options.profile,
+            options.size_classes,
+            options.build_policy,
+        )
+        .unwrap();
+        producer
+            .add_container(g + 1, &[group], &frames, &[1])
+            .await
+            .unwrap();
+    }
+    let reference = producer.finish().await.unwrap();
+    let snapshot = AuthenticatedSnapshot::open(&client, &reference)
+        .await
+        .unwrap();
+    let reader = SnapshotIndexReader::with_budget_for_profile(
+        client.clone(),
+        128 << 20,
+        super::SnapshotMountBudget::defaults(),
+        AccessProfile::RandomSmallFile,
+    );
+    for g in 0..groups {
+        let ino = g * files_per_group + 2;
+        assert!(
+            snapshot
+                .inode_entry(&client, &reader, ino, 512 * 1024)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    let before = gets.load(Ordering::SeqCst);
+    for g in (0..groups).rev() {
+        let ino = g * files_per_group + 3;
+        assert!(
+            snapshot
+                .inode_entry(&client, &reader, ino, 512 * 1024)
+                .await
+                .unwrap()
+                .is_some()
+        );
+    }
+    assert_eq!(
+        gets.load(Ordering::SeqCst) - before,
+        0,
+        "128 MiB metadata cache must retain >8 MiB of RandomSmallFile GroupMeta entries"
+    );
+}

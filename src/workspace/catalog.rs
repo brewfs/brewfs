@@ -8,8 +8,8 @@ use super::error::WorkspaceError;
 use super::ids::{JournalId, LayerId, LeaseId, SnapshotId, WorkspaceId};
 use super::model::{
     AclDelta, BaseRevision, DataExtentDelta, DentryDelta, InodeDelta, InodeState, LayerRecord,
-    LayerState, SealJournal, SnapshotLease, SnapshotRecord, ValueOp, VolumeHeader, WorkspaceRecord,
-    XattrDelta,
+    LayerState, SealJournal, SharedMountSessionRecord, SnapshotLease, SnapshotRecord, ValueOp,
+    VolumeHeader, WorkspaceRecord, XattrDelta,
 };
 
 /// Shared by packed extent readers and writable-head publication admission.
@@ -259,6 +259,11 @@ pub struct PermissionSnapshot {
     pub dentries: Vec<DentryDelta>,
 }
 
+pub struct NativeLookupRows {
+    pub dentries: Vec<DentryDelta>,
+    pub target: Option<(i64, PermissionSnapshot)>,
+}
+
 /// Mode, ACL bytes and a new namespace entry share a single guarded commit.
 /// A changed read version returns Busy to the caller for a fresh resolve and
 /// policy calculation. It cannot transparently replay stale inode/ACL input.
@@ -427,6 +432,42 @@ impl VersionedMutation {
             })
         })
     }
+}
+
+/// Per-row expected upper-layer state checked atomically in `MountMode::Shared`
+/// transactions so disjoint directories/files commit in parallel without
+/// contending on the global head layer sequence, while conflicting updates to
+/// the same inode/dentry/xattr/ACL serialize via CAS retry.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SharedRowCheck {
+    Inode {
+        ino: i64,
+        expected: Option<InodeDelta>,
+    },
+    Dentry {
+        parent_ino: i64,
+        name: Vec<u8>,
+        expected: Option<DentryDelta>,
+    },
+    Xattr {
+        ino: i64,
+        name: Vec<u8>,
+        expected: Option<XattrDelta>,
+    },
+    Acl {
+        ino: i64,
+        acl_type: u8,
+        acl_id: i64,
+        expected: Option<AclDelta>,
+    },
+}
+
+/// Conditional commit executed under an active `MountMode::Shared` session.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SharedVersionedMutation {
+    pub mutation: VersionedMutation,
+    pub row_checks: Vec<SharedRowCheck>,
+    pub packed_binding: Option<PackedLowerBinding>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -637,6 +678,24 @@ pub trait WorkspaceStore: Send + Sync {
         None
     }
 
+    /// Peek at the head record this store last committed for `head` without
+    /// consuming the mutation hint.
+    fn peek_committed_head(&self, _head: LayerId) -> Option<LayerRecord> {
+        None
+    }
+
+    /// Returns true iff sealed layer `layer_id` contains zero inode, dentry,
+    /// xattr, ACL, or extent deltas for any inode in `2..=highest_packed_inode`.
+    /// Used to soundly arm the untouched-lower fast path on hybrid packed+native
+    /// sealed bases where native subtrees live strictly above `highest_packed_inode`.
+    async fn sealed_layer_packed_range_untouched(
+        &self,
+        _layer_id: LayerId,
+        _highest_packed_inode: i64,
+    ) -> Result<bool, WorkspaceError> {
+        Ok(false)
+    }
+
     /// Per-inode read fence for a frozen base: the head/lease guard is still
     /// held, the head still sits on `base`, and this inode's upper rows are
     /// exactly `expected`. Unrelated writes to other inodes do not fence.
@@ -699,6 +758,12 @@ pub trait WorkspaceStore: Send + Sync {
             _ => self.allocate_id(name).await,
         }
     }
+    /// Raise the durable `"slice"` allocator floor to at least `floor` so
+    /// independent namespaces sharing one S3 bucket never collide on
+    /// `chunks-v2/<slice_id>/0` create-only uploads.
+    async fn seed_slice_allocator_floor(&self, _floor: i64) -> Result<(), WorkspaceError> {
+        Ok(())
+    }
     async fn create_volume_root(
         &self,
         request: CreateVolumeRoot,
@@ -735,6 +800,77 @@ pub trait WorkspaceStore: Send + Sync {
         &self,
         workspace_id: WorkspaceId,
     ) -> Result<Vec<SnapshotLease>, WorkspaceError>;
+
+    /// Acquire a concurrent writable session for `MountMode::Shared`.
+    /// Mutually exclusive with any live exclusive `active_lease`.
+    async fn acquire_shared_session(
+        &self,
+        _request: AcquireLease,
+    ) -> Result<SharedMountSessionRecord, WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "shared multi-mount workspace session",
+        ))
+    }
+
+    async fn renew_shared_session(
+        &self,
+        _request: RenewLease,
+    ) -> Result<SharedMountSessionRecord, WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "shared multi-mount workspace session",
+        ))
+    }
+
+    async fn release_shared_session(&self, _request: ReleaseLease) -> Result<(), WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "shared multi-mount workspace session",
+        ))
+    }
+
+    async fn list_shared_sessions(
+        &self,
+        _workspace_id: WorkspaceId,
+    ) -> Result<Vec<SharedMountSessionRecord>, WorkspaceError> {
+        Ok(Vec::new())
+    }
+
+    /// Validate workspace state, writable head, sealed base, and an active
+    /// `MountMode::Shared` session without failing on unrelated peer mutations.
+    async fn validate_shared_read_fence(
+        &self,
+        _guard: HeadGuard,
+        _expected_layers: [LayerRecord; 2],
+    ) -> Result<(), WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "shared multi-mount read fence",
+        ))
+    }
+
+    /// Capture the current writable head and sealed base while authenticating
+    /// an active `MountMode::Shared` session.
+    async fn read_shared_fenced_layers(
+        &self,
+        guard: HeadGuard,
+        base: LayerRecord,
+    ) -> Result<[LayerRecord; 2], WorkspaceError> {
+        let head = self.load_layer(guard.expected_head_layer_id).await?;
+        let layers = [head, base];
+        self.validate_shared_read_fence(guard, layers.clone())
+            .await?;
+        Ok(layers)
+    }
+
+    /// Per-row CAS metadata/extent commit under an active `MountMode::Shared`
+    /// session. Disjoint directories/files commit concurrently without
+    /// contending on `head_layer.next_sequence`.
+    async fn apply_shared_versioned_mutation(
+        &self,
+        _request: SharedVersionedMutation,
+    ) -> Result<MutationResult, WorkspaceError> {
+        Err(WorkspaceError::UnsupportedCapability(
+            "shared multi-mount versioned mutation",
+        ))
+    }
 
     async fn get_dentry_deltas(
         &self,
@@ -802,6 +938,12 @@ pub trait WorkspaceStore: Send + Sync {
         &self,
         request: ExtentQuery,
     ) -> Result<Vec<DataExtentDelta>, WorkspaceError>;
+    async fn get_small_file_extents(
+        &self,
+        request: ExtentQuery,
+    ) -> Result<Vec<DataExtentDelta>, WorkspaceError> {
+        self.get_extent_deltas(request).await
+    }
     async fn get_xattr_deltas(
         &self,
         request: XattrQuery,
@@ -873,6 +1015,20 @@ pub trait WorkspaceStore: Send + Sync {
     /// commit version and backend transactions provide rollback on failure.
     fn supports_versioned_permissions(&self) -> bool {
         false
+    }
+
+    /// A target inode and its permission rows can be read in one backend request.
+    fn single_request_permission_snapshot(&self) -> bool {
+        false
+    }
+
+    async fn native_lookup_rows(
+        &self,
+        _layers: [LayerId; 2],
+        _parent: i64,
+        _name: &[u8],
+    ) -> Result<Option<NativeLookupRows>, WorkspaceError> {
+        Ok(None)
     }
 
     fn supports_packed_permissions(&self) -> bool {

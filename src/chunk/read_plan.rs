@@ -40,10 +40,19 @@ impl ReadPlanSegment {
     }
 }
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct ResolvedReadPlan {
     pub segments: Vec<ReadPlanSegment>,
+    pub(crate) parent_cache: Option<Arc<crate::workspace::parent_read_cache::ParentReadCache>>,
 }
+
+impl PartialEq for ResolvedReadPlan {
+    fn eq(&self, other: &Self) -> bool {
+        self.segments == other.segments
+    }
+}
+
+impl Eq for ResolvedReadPlan {}
 
 impl ResolvedReadPlan {
     fn validate(&self, requested_offset: u64, requested_len: u64) -> Result<(), ReadPlanError> {
@@ -611,15 +620,36 @@ fn validate_source(source: &ReadSource, logical_len: u64) -> Result<(), ReadPlan
 pub trait UnifiedReadSourceFetcher: Send + Sync {
     async fn read_source(&self, source: &ReadSource, output: &mut [u8]) -> anyhow::Result<()>;
 
+    /// Populate caches for a read source without delivering bytes to a caller.
+    /// Fetchers backed by a block store override this to call `warm_range`
+    /// directly and avoid allocating a scratch output buffer.
+    async fn warm_source(&self, source: &ReadSource, len: usize) -> anyhow::Result<()> {
+        if matches!(source, ReadSource::Hole | ReadSource::PackedInline { .. }) || len == 0 {
+            return Ok(());
+        }
+        let mut scratch = vec![0; len];
+        self.read_source(source, &mut scratch).await
+    }
+
     async fn ensure_generation(&self, _generation: ReadGeneration) -> anyhow::Result<()> {
         Ok(())
     }
 }
 
-/// Execute a unified plan into the caller's buffer.  Sources are dispatched
-/// through one trait, while the fetcher remains free to coalesce packed
-/// ranges internally.  The output is zero-filled first, so sparse gaps need
-/// no explicit segment.
+fn zero_uncovered_ranges(
+    output: &mut [u8],
+    data_ranges: impl IntoIterator<Item = std::ops::Range<usize>>,
+) {
+    let mut cursor = 0;
+    for range in data_ranges {
+        output[cursor..range.start].fill(0);
+        cursor = range.end;
+    }
+    output[cursor..].fill(0);
+}
+
+/// Execute a unified plan into the caller's buffer, clearing sparse gaps
+/// before dispatching data reads through the source fetcher.
 pub async fn execute_unified_into<F: UnifiedReadSourceFetcher + ?Sized>(
     fetcher: &F,
     requested_offset: u64,
@@ -633,7 +663,17 @@ pub async fn execute_unified_into<F: UnifiedReadSourceFetcher + ?Sized>(
         .ensure_generation(plan.generation)
         .await
         .map_err(ReadPlanError::from_source)?;
-    output.fill(0);
+    // Validation bounds every segment by the usize-sized output range.
+    zero_uncovered_ranges(
+        output,
+        plan.segments
+            .iter()
+            .filter(|segment| !matches!(&segment.source, ReadSource::Hole))
+            .map(|segment| {
+                let start = (segment.logical_offset - requested_offset) as usize;
+                start..start + segment.length as usize
+            }),
+    );
     for segment in &plan.segments {
         if matches!(&segment.source, ReadSource::Hole) {
             continue;
@@ -647,6 +687,39 @@ pub async fn execute_unified_into<F: UnifiedReadSourceFetcher + ?Sized>(
             .ok_or_else(|| ReadPlanError::Invalid("output range overflows".into()))?;
         fetcher
             .read_source(&segment.source, &mut output[output_start..output_end])
+            .await
+            .map_err(ReadPlanError::from_source)?;
+    }
+    fetcher
+        .ensure_generation(plan.generation)
+        .await
+        .map_err(ReadPlanError::from_source)?;
+    Ok(())
+}
+
+/// Populate caches for a unified plan without allocating a full delivery buffer.
+pub async fn warm_unified<F: UnifiedReadSourceFetcher + ?Sized>(
+    fetcher: &F,
+    requested_offset: u64,
+    requested_len: u64,
+    plan: &UnifiedReadPlan,
+) -> Result<(), ReadPlanError> {
+    plan.validate(requested_offset, requested_len)?;
+    fetcher
+        .ensure_generation(plan.generation)
+        .await
+        .map_err(ReadPlanError::from_source)?;
+    for segment in &plan.segments {
+        if matches!(
+            &segment.source,
+            ReadSource::Hole | ReadSource::PackedInline { .. }
+        ) {
+            continue;
+        }
+        let seg_len = usize::try_from(segment.length)
+            .map_err(|_| ReadPlanError::Invalid("segment length exceeds usize".into()))?;
+        fetcher
+            .warm_source(&segment.source, seg_len)
             .await
             .map_err(ReadPlanError::from_source)?;
     }
@@ -877,7 +950,15 @@ pub async fn warm_resolved<B: BlockStore + Sync>(
             let key = (*slice_id, index);
             let len = usize::try_from(block.len)
                 .map_err(|_| ReadPlanError::Invalid("block length exceeds usize".into()))?;
-            futures.push(async move { store.warm_range(key, block.offset, len).await });
+            futures.push(async move {
+                if let Some(cache) = &plan.parent_cache {
+                    cache
+                        .read(store, key, block.offset, &mut vec![0; len])
+                        .await
+                } else {
+                    store.warm_range(key, block.offset, len).await
+                }
+            });
         }
     }
     while let Some(result) = futures.next().await {
@@ -897,7 +978,54 @@ pub async fn execute_into<B: BlockStore + Sync>(
         .map_err(|_| ReadPlanError::Invalid("output length exceeds u64".into()))?;
     plan.validate(requested_offset, requested_len)?;
 
-    output.fill(0);
+    // Fast path for the common single-segment, single-block read (e.g., 4 KiB
+    // random reads): avoids zeroing pass and FuturesUnordered allocation.
+    if let [
+        ReadPlanSegment::Data {
+            logical_offset,
+            length,
+            slice_id,
+            slice_offset,
+        },
+    ] = plan.segments.as_slice()
+        && *logical_offset == requested_offset
+        && *length == requested_len
+    {
+        let mut iter = block_span_iter_slice(SliceOffset::from(*slice_offset), *length, layout);
+        if let Some(block) = iter.next()
+            && iter.next().is_none()
+        {
+            if block.len.as_usize() != output.len() {
+                return Err(ReadPlanError::Invalid(
+                    "block spans do not cover the data segment".into(),
+                ));
+            }
+            let key = (*slice_id, block.index.as_u32());
+            if let Some(cache) = &plan.parent_cache {
+                if !store.try_read_cached_range(key, block.offset, output).await {
+                    cache.read(store, key, block.offset, output).await?;
+                }
+            } else {
+                store.read_range(key, block.offset, output).await?;
+            }
+            return Ok(());
+        }
+    }
+
+    zero_uncovered_ranges(
+        output,
+        plan.segments.iter().filter_map(|segment| match segment {
+            ReadPlanSegment::Data {
+                logical_offset,
+                length,
+                ..
+            } => {
+                let start = (*logical_offset - requested_offset) as usize;
+                Some(start..start + *length as usize)
+            }
+            ReadPlanSegment::Zero { .. } => None,
+        }),
+    );
     let mut futures = FuturesUnordered::new();
     for segment in &plan.segments {
         let ReadPlanSegment::Data {
@@ -933,9 +1061,16 @@ pub async fn execute_into<B: BlockStore + Sync>(
             let block_offset = block.offset;
             futures.push(async move {
                 // SAFETY: block spans and plan segments were validated as disjoint.
-                store
-                    .read_range(key, block_offset, unsafe { send_buf.as_mut_slice() })
-                    .await
+                let output = unsafe { send_buf.as_mut_slice() };
+                if let Some(cache) = &plan.parent_cache {
+                    if store.try_read_cached_range(key, block_offset, output).await {
+                        Ok(())
+                    } else {
+                        cache.read(store, key, block_offset, output).await
+                    }
+                } else {
+                    store.read_range(key, block_offset, output).await
+                }
             });
         }
         if consumed != output_len {
@@ -1018,6 +1153,7 @@ mod tests {
         let mut store = TestStore::default();
         store.blocks.insert((7, 0), b"abcdefgh".to_vec());
         let plan = ResolvedReadPlan {
+            parent_cache: None,
             segments: vec![
                 ReadPlanSegment::Zero {
                     logical_offset: 2,
@@ -1057,6 +1193,7 @@ mod tests {
         let store = TestStore::default();
         let cases = [
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![
                     ReadPlanSegment::Zero {
                         logical_offset: 0,
@@ -1069,6 +1206,7 @@ mod tests {
                 ],
             },
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![ReadPlanSegment::Data {
                     logical_offset: 3,
                     length: 2,
@@ -1501,6 +1639,42 @@ mod tests {
             }
             Ok(())
         }
+    }
+
+    #[tokio::test]
+    async fn unified_executor_zeroes_prefix_explicit_hole_gaps_and_suffix() {
+        let plan = UnifiedReadPlan {
+            generation: ReadGeneration::readonly([5; 32]),
+            logical_size: 15,
+            segments: vec![
+                LogicalSegment {
+                    logical_offset: 6,
+                    length: 2,
+                    source: ReadSource::UpperBlock {
+                        key: (1, 0),
+                        block_offset: 0,
+                    },
+                },
+                LogicalSegment {
+                    logical_offset: 8,
+                    length: 2,
+                    source: ReadSource::Hole,
+                },
+                LogicalSegment {
+                    logical_offset: 11,
+                    length: 2,
+                    source: ReadSource::LegacySlice {
+                        slice_id: 2,
+                        slice_offset: 0,
+                    },
+                },
+            ],
+        };
+        let mut output = [0xff; 10];
+        execute_unified_into(&UnifiedTestFetcher, 5, &plan, &mut output)
+            .await
+            .unwrap();
+        assert_eq!(&output, b"\0UU\0\0\0LL\0\0");
     }
 
     #[tokio::test]

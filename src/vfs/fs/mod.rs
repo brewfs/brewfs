@@ -227,6 +227,14 @@ where
         true
     }
 
+    fn mark_write_dirty_extending_size(&self, fh: u64) -> bool {
+        let Some(handle) = self.handles.get(&fh) else {
+            return false;
+        };
+        handle.mark_write_dirty_extending_size();
+        true
+    }
+
     fn take_write_dirty_for_inode(&self, ino: i64) -> WriteDirtyState {
         let mut state = WriteDirtyState::clean();
         for fh in self.handles_for(ino) {
@@ -373,6 +381,7 @@ where
     fallocate_statfs_cache: StdMutex<Option<FallocateStatFsCache>>,
     posix_lock_owners: DashMap<(i64, i64), ()>,
     fuse_lock_owners_by_handle: DashMap<(i64, u64, i64), ()>,
+    shared_open_stamps: DashMap<i64, (u64, i64, i64, Option<u64>)>,
     pub(crate) stats: Arc<crate::vfs::stats::FsStats>,
     memory_budget: Option<MemoryBudget>,
     vfs_timing_enabled: bool,
@@ -558,13 +567,6 @@ where
                                 #[cfg(feature = "workspace")]
                                 if let Some(provider) = backend.workspace_read_plan() {
                                     if provider.supports_prepared_unified_read() {
-                                        let Ok(len) = usize::try_from(span.len) else {
-                                            return;
-                                        };
-                                        let Ok(_output_owner) = provider.reserve_read_output(len)
-                                        else {
-                                            return;
-                                        };
                                         let Ok(Some(prepared)) = provider
                                             .prepare_unified_read(
                                                 ino,
@@ -576,16 +578,15 @@ where
                                         else {
                                             return;
                                         };
-                                        let mut output = vec![0; len];
-                                        let _ = crate::chunk::read_plan::execute_unified_into(
+                                        let _ = crate::chunk::read_plan::warm_unified(
                                             prepared.fetcher.as_ref(),
                                             span.offset,
+                                            span.len,
                                             &prepared.plan,
-                                            &mut output,
                                         )
                                         .await;
-                                        // Retain prepared child and output owners through
-                                        // execution. Prefetch has no caller delivery credit.
+                                        // Retain prepared child owners through
+                                        // warming. Prefetch has no caller delivery credit.
                                         return;
                                     }
                                     let Ok(plan) = provider
@@ -797,6 +798,7 @@ where
             fallocate_statfs_cache: StdMutex::new(None),
             posix_lock_owners: DashMap::new(),
             fuse_lock_owners_by_handle: DashMap::new(),
+            shared_open_stamps: DashMap::new(),
             stats,
             memory_budget,
             vfs_timing_enabled: vfs_timing_enabled_from_env(),
@@ -1142,6 +1144,8 @@ where
     state: Arc<VfsState<S, M>>,
     /// Mount-local override; None preserves the legacy environment setting.
     fuse_keep_cache: Option<bool>,
+    /// Mount-local override for FUSE_POSIX_ACL negotiation; None uses meta capability.
+    fuse_posix_acl: Option<bool>,
     pub(crate) packed_snapshot_cache_ttl: Option<Duration>,
     /// Background tasks (compaction and gc) - only present when enabled
     #[allow(dead_code)]
@@ -1179,6 +1183,7 @@ where
             core: Arc::clone(&self.core),
             state: Arc::clone(&self.state),
             fuse_keep_cache: self.fuse_keep_cache,
+            fuse_posix_acl: self.fuse_posix_acl,
             packed_snapshot_cache_ttl: self.packed_snapshot_cache_ttl,
             // Note: background tasks are not cloned as they should be unique per VFS instance
             background_tasks: None,
@@ -1711,6 +1716,7 @@ where
             core,
             state,
             fuse_keep_cache: None,
+            fuse_posix_acl: None,
             packed_snapshot_cache_ttl: None,
             background_tasks,
         })
@@ -1737,6 +1743,15 @@ where
 
     pub(crate) fn fuse_keep_cache_setting(&self) -> Option<bool> {
         self.fuse_keep_cache
+    }
+
+    pub(crate) fn with_fuse_posix_acl(mut self, posix_acl: Option<bool>) -> Self {
+        self.fuse_posix_acl = posix_acl;
+        self
+    }
+
+    pub(crate) fn fuse_posix_acl_setting(&self) -> Option<bool> {
+        self.fuse_posix_acl
     }
 
     pub(crate) fn root_ino(&self) -> i64 {
@@ -2378,7 +2393,19 @@ where
         };
 
         // close-to-open semantics: if there is a local state, it should be considered as the newest state.
-        if let Some(size) = self.inode_size_cached(ino) {
+        if self.meta_layer().shared_multi_mount() {
+            if self.state.handles.has_write_handle(ino) {
+                if let Some(size) = self.inode_size_cached(ino) {
+                    attr.size = size;
+                }
+            } else if let Some(inode) = self.state.inodes.get(&ino)
+                && inode.file_size() != attr.size
+            {
+                inode.set_size(attr.size);
+                inode.set_committed_size(attr.size);
+                inode.invalidate_allocated_blocks();
+            }
+        } else if let Some(size) = self.inode_size_cached(ino) {
             attr.size = size;
         }
 
@@ -2394,7 +2421,19 @@ where
         let Some((ino, mut attr)) = self.meta_lookup_with_attr_bytes(parent, name).await? else {
             return Ok(None);
         };
-        if let Some(size) = self.inode_size_cached(ino) {
+        if self.meta_layer().shared_multi_mount() {
+            if self.state.handles.has_write_handle(ino) {
+                if let Some(size) = self.inode_size_cached(ino) {
+                    attr.size = size;
+                }
+            } else if let Some(inode) = self.state.inodes.get(&ino)
+                && inode.file_size() != attr.size
+            {
+                inode.set_size(attr.size);
+                inode.set_committed_size(attr.size);
+                inode.invalidate_allocated_blocks();
+            }
+        } else if let Some(size) = self.inode_size_cached(ino) {
             attr.size = size;
         }
         tracing::debug!(ino, nlink = attr.nlink, kind = ?attr.kind, "child_attr_of_bytes");
@@ -2415,7 +2454,19 @@ where
         };
 
         // close-to-open semantics: if there is a local state, it should be considered as the newest state.
-        if let Some(size) = self.inode_size_cached(ino) {
+        if self.meta_layer().shared_multi_mount() {
+            if self.state.handles.has_write_handle(ino) {
+                if let Some(size) = self.inode_size_cached(ino) {
+                    attr.size = size;
+                }
+            } else if let Some(inode) = self.state.inodes.get(&ino)
+                && inode.file_size() != attr.size
+            {
+                inode.set_size(attr.size);
+                inode.set_committed_size(attr.size);
+                inode.invalidate_allocated_blocks();
+            }
+        } else if let Some(size) = self.inode_size_cached(ino) {
             attr.size = size;
         }
 
@@ -2525,7 +2576,34 @@ where
         Ok(())
     }
 
-    fn flush_needs_mtime_ctime_update(dirty_state: WriteDirtyState, flushed_pending: bool) -> bool {
+    fn refresh_cached_handle_mtime_ctime(&self, ino: i64) {
+        let Ok(now) = Self::current_timestamp_nanos() else {
+            return;
+        };
+        let local_size = self.inode_size_cached(ino);
+        if let Some(size) = local_size
+            && let Some(inode) = self.state.inodes.get(&ino)
+        {
+            inode.extend_committed_size(size);
+        }
+        if let Some(mut cached_attr) = self.state.handles.attr_for_inode(ino) {
+            if let Some(size) = local_size {
+                cached_attr.size = cached_attr.size.max(size);
+            }
+            cached_attr.mtime = cached_attr.mtime.max(now);
+            cached_attr.ctime = cached_attr.ctime.max(now);
+            self.state.handles.update_attr_for_inode(ino, &cached_attr);
+        }
+    }
+
+    fn flush_needs_mtime_ctime_update(
+        dirty_state: WriteDirtyState,
+        flushed_pending: bool,
+        write_updates_mtime_ctime: bool,
+    ) -> bool {
+        if write_updates_mtime_ctime && flushed_pending {
+            return false;
+        }
         if !dirty_state.dirty {
             return flushed_pending;
         }
@@ -5762,7 +5840,7 @@ where
                 );
                 if written > 0 {
                     let new_end = offset + written as u64;
-                    if new_end > visible_size {
+                    if new_end > visible_size || self.meta_layer().write_updates_mtime_ctime() {
                         handle.mark_write_dirty_extending_size();
                     } else {
                         handle.mark_write_dirty();
@@ -5970,8 +6048,21 @@ where
         data: &[u8],
         creation_unique: u64,
     ) -> Result<usize, VfsError> {
+        self.write_cached_ino_for_handle(ino, 0, offset, data, creation_unique)
+            .await
+    }
+
+    pub(crate) async fn write_cached_ino_for_handle(
+        &self,
+        ino: i64,
+        fh: u64,
+        offset: u64,
+        data: &[u8],
+        creation_unique: u64,
+    ) -> Result<usize, VfsError> {
         #[cfg(test)]
-        write_diagnostic("vfs-cache-entry", ino, 0, offset, data.len());
+        write_diagnostic("vfs-cache-entry", ino, fh, offset, data.len());
+        let handle_fh = (fh != 0).then_some(fh);
         #[cfg(feature = "workspace")]
         if self.packed_mutation_needs_driver() {
             let driver = self.packed_mutation_admit(&[std::mem::size_of_val(data)])?;
@@ -5979,12 +6070,18 @@ where
             let vfs = self.clone();
             return driver
                 .run(async move {
-                    vfs.packed_owned_write_cached_ino(ino, offset, &data, creation_unique)
-                        .await
+                    vfs.packed_owned_write_cached_ino(
+                        ino,
+                        handle_fh,
+                        offset,
+                        &data,
+                        creation_unique,
+                    )
+                    .await
                 })
                 .await?;
         }
-        self.packed_owned_write_cached_ino(ino, offset, data, creation_unique)
+        self.packed_owned_write_cached_ino(ino, handle_fh, offset, data, creation_unique)
             .await
     }
 
@@ -5992,12 +6089,19 @@ where
     async fn packed_owned_write_cached_ino(
         &self,
         ino: i64,
+        fh: Option<u64>,
         offset: u64,
         data: &[u8],
         creation_unique: u64,
     ) -> Result<usize, VfsError> {
         #[cfg(test)]
-        write_diagnostic("vfs-cache-owned-entry", ino, 0, offset, data.len());
+        write_diagnostic(
+            "vfs-cache-owned-entry",
+            ino,
+            fh.unwrap_or(0),
+            offset,
+            data.len(),
+        );
         if data.is_empty() {
             return Ok(0);
         }
@@ -6023,6 +6127,11 @@ where
                 .reader
                 .invalidate(ino as u64, offset, written)
                 .await;
+            if let Some(fh) = fh
+                && written > 0
+            {
+                self.state.handles.mark_write_dirty(fh);
+            }
             return Ok(written);
         }
 
@@ -6040,10 +6149,19 @@ where
             #[cfg(test)]
             write_diagnostic("vfs-cache-append-lock-after", ino, 0, offset, data.len());
             let inode = self.ensure_inode_registered(ino).await?;
+            let prev_size = inode.file_size();
             if self
-                .try_sparse_zero_extend(ino, offset, data, inode.file_size())
+                .try_sparse_zero_extend(ino, offset, data, prev_size)
                 .await?
             {
+                if let Some(fh) = fh {
+                    let new_end = offset.saturating_add(data.len() as u64);
+                    if new_end > prev_size {
+                        self.state.handles.mark_write_dirty_extending_size(fh);
+                    } else {
+                        self.state.handles.mark_write_dirty(fh);
+                    }
+                }
                 return Ok(data.len());
             }
             let writer = self.state.writer.ensure_file(inode.clone());
@@ -6067,20 +6185,39 @@ where
             let new_end = offset
                 .checked_add(written as u64)
                 .ok_or(VfsError::FileTooLarge)?;
-            if new_end > inode.file_size() {
+            if new_end > prev_size {
                 self.extend_local_file_size(ino, new_end);
+            }
+            if let Some(fh) = fh
+                && written > 0
+            {
+                if self.meta_layer().write_updates_mtime_ctime() {
+                    self.state.handles.mark_write_dirty_extending_size(fh);
+                } else {
+                    self.state.handles.mark_write_dirty(fh);
+                }
             }
             return Ok(written);
         }
 
         let inode = self.ensure_inode_registered(ino).await?;
+        let prev_size = inode.file_size();
         if data.len() <= SPARSE_ZERO_MAX_SCAN_BYTES {
             let mutation_lock = self.state.append_lock(ino);
             let _mutation_guard = mutation_lock.lock_owned().await;
+            let locked_prev_size = inode.file_size();
             if self
-                .try_sparse_zero_extend(ino, offset, data, inode.file_size())
+                .try_sparse_zero_extend(ino, offset, data, locked_prev_size)
                 .await?
             {
+                if let Some(fh) = fh {
+                    let new_end = offset.saturating_add(data.len() as u64);
+                    if new_end > locked_prev_size {
+                        self.state.handles.mark_write_dirty_extending_size(fh);
+                    } else {
+                        self.state.handles.mark_write_dirty(fh);
+                    }
+                }
                 return Ok(data.len());
             }
         }
@@ -6097,8 +6234,17 @@ where
             .invalidate(ino as u64, offset, written)
             .await;
         let new_end = offset + written as u64;
-        if new_end > inode.file_size() {
+        if new_end > prev_size {
             self.extend_local_file_size(ino, new_end);
+        }
+        if let Some(fh) = fh
+            && written > 0
+        {
+            if self.meta_layer().write_updates_mtime_ctime() {
+                self.state.handles.mark_write_dirty_extending_size(fh);
+            } else {
+                self.state.handles.mark_write_dirty(fh);
+            }
         }
 
         Ok(written)
@@ -6473,6 +6619,17 @@ where
             .await
     }
 
+    pub(crate) async fn open_fresh_ino_with_cache_hint(
+        &self,
+        ino: i64,
+        read: bool,
+        write: bool,
+        append: bool,
+    ) -> Result<(u64, bool), VfsError> {
+        self.open_with_attr_refresh_and_cache_hint(ino, None, read, write, append, false)
+            .await
+    }
+
     async fn open_with_attr_refresh(
         &self,
         ino: i64,
@@ -6482,6 +6639,20 @@ where
         append: bool,
         refresh_attr: bool,
     ) -> Result<u64, VfsError> {
+        self.open_with_attr_refresh_and_cache_hint(ino, attr, read, write, append, refresh_attr)
+            .await
+            .map(|(fh, _)| fh)
+    }
+
+    async fn open_with_attr_refresh_and_cache_hint(
+        &self,
+        ino: i64,
+        attr: Option<FileAttr>,
+        read: bool,
+        write: bool,
+        append: bool,
+        refresh_attr: bool,
+    ) -> Result<(u64, bool), VfsError> {
         #[cfg(feature = "workspace")]
         if self.packed_mutation_needs_driver() {
             let driver = self.packed_mutation_admit(&[])?;
@@ -6516,7 +6687,7 @@ where
         write: bool,
         append: bool,
         refresh_attr: bool,
-    ) -> Result<u64, VfsError> {
+    ) -> Result<(u64, bool), VfsError> {
         // Exhaustion must fail before admission, fresh stat, record_open, or
         // inode mutation. A later failed admission/stat/open consumes a gap.
         let fh = self.state.handles.next_handle()?;
@@ -6527,26 +6698,65 @@ where
                 .map_err(|error| VfsError::from_meta(PathHint::none(), error))?
         );
         let fresh_ino = attr.is_none();
+        let shared_multi_mount = self.meta_layer().shared_multi_mount();
+        let mut shared_keep_cache = true;
 
         // Cached callers retain their attr path; only a requested refresh or
         // an attr-less fresh-ino open performs the original fresh stat.
-        let mut latest_attr = match attr {
-            Some(attr) if !refresh_attr => attr,
-            _ => match crate::observe_hot_path!(
-                OpenStat,
-                self.meta_stat_for_open(ino, read, write, append).await
-            ) {
-                Ok(Some(fresh)) => fresh,
+        // Shared multi-mount always checks Close-to-Open open_stamp().
+        let mut latest_attr = if shared_multi_mount {
+            match crate::observe_hot_path!(OpenStat, self.meta_layer().open_stamp(ino).await) {
+                Ok(Some((fresh, data_version))) => {
+                    let new_stamp = (fresh.size, fresh.mtime, fresh.ctime, data_version);
+                    let unchanged = self
+                        .state
+                        .shared_open_stamps
+                        .get(&ino)
+                        .is_some_and(|entry| *entry.value() == new_stamp);
+                    if !unchanged {
+                        self.state.shared_open_stamps.insert(ino, new_stamp);
+                        self.state.reader.invalidate_all(ino as u64).await;
+                        if let Some(inode) = self.state.inodes.get(&ino)
+                            && !self.state.handles.has_write_handle(ino)
+                        {
+                            inode.set_size(fresh.size);
+                            inode.set_committed_size(fresh.size);
+                            inode.invalidate_allocated_blocks();
+                            inode.bump_data_epoch();
+                        }
+                    }
+                    shared_keep_cache = unchanged;
+                    fresh
+                }
                 Ok(None) => {
                     return Err(VfsError::NotFound {
                         path: PathHint::none(),
                     });
                 }
                 Err(err) => {
-                    tracing::warn!("open: stat_fresh failed for ino {}: {}", ino, err);
+                    tracing::warn!("open: open_stamp failed for ino {}: {}", ino, err);
                     return Err(VfsError::StaleNetworkFileHandle);
                 }
-            },
+            }
+        } else {
+            match attr {
+                Some(attr) if !refresh_attr => attr,
+                _ => match crate::observe_hot_path!(
+                    OpenStat,
+                    self.meta_stat_for_open(ino, read, write, append).await
+                ) {
+                    Ok(Some(fresh)) => fresh,
+                    Ok(None) => {
+                        return Err(VfsError::NotFound {
+                            path: PathHint::none(),
+                        });
+                    }
+                    Err(err) => {
+                        tracing::warn!("open: stat_fresh failed for ino {}: {}", ino, err);
+                        return Err(VfsError::StaleNetworkFileHandle);
+                    }
+                },
+            }
         };
         if fresh_ino && latest_attr.kind == FileType::Dir {
             return Err(VfsError::IsADirectory {
@@ -6557,6 +6767,7 @@ where
         // Preserve the original refresh-only dirty-size adjustment before
         // record_open. Cached/fresh-ino attrs keep their original ordering.
         if refresh_attr
+            && (!shared_multi_mount || self.state.handles.has_write_handle(ino))
             && let Some(inode) = self.state.inodes.get(&ino)
             && inode.file_size() > latest_attr.size
         {
@@ -6575,7 +6786,13 @@ where
             let guard = self
                 .lock_inode(ino)
                 .or_insert_with(|| Inode::new(ino, latest_attr.size));
-            if latest_attr.size > guard.file_size() {
+            if shared_multi_mount && !self.state.handles.has_write_handle(ino) {
+                if guard.file_size() != latest_attr.size {
+                    guard.set_size(latest_attr.size);
+                    guard.set_committed_size(latest_attr.size);
+                    guard.invalidate_allocated_blocks();
+                }
+            } else if latest_attr.size > guard.file_size() {
                 guard.extend_size(latest_attr.size);
             } else if guard.file_size() > latest_attr.size {
                 latest_attr.size = guard.file_size();
@@ -6588,7 +6805,7 @@ where
                 HandleFlags::new(read, write, append),
                 memory_guard,
             );
-            Ok(handle.fh)
+            Ok((handle.fh, shared_keep_cache))
         })
     }
 
@@ -6658,7 +6875,8 @@ where
         let flush_result: Result<(), VfsError> = if handle.flags.write {
             Box::pin(async {
                 let dirty_state = self.state.handles.take_write_dirty(fh);
-                let flushed_pending = if dirty_state.dirty {
+                let shared_multi_mount = self.meta_layer().shared_multi_mount();
+                let flushed_pending = if dirty_state.dirty || shared_multi_mount {
                     #[cfg(feature = "native-packed-base")]
                     {
                         if let Some(runtime) = self.native_runtime() {
@@ -6685,8 +6903,21 @@ where
                 } else {
                     false
                 };
-                if Self::flush_needs_mtime_ctime_update(dirty_state, flushed_pending) {
+                let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+                if Self::flush_needs_mtime_ctime_update(
+                    dirty_state,
+                    flushed_pending,
+                    write_updates_mtime_ctime,
+                ) {
                     self.update_mtime_ctime(handle.ino).await?;
+                } else if flushed_pending && write_updates_mtime_ctime {
+                    self.refresh_cached_handle_mtime_ctime(handle.ino);
+                }
+                if shared_multi_mount {
+                    self.meta_layer()
+                        .flush_metadata()
+                        .await
+                        .map_err(|error| VfsError::from_meta(PathHint::none(), error))?;
                 }
                 Ok(())
             })
@@ -6819,17 +7050,24 @@ where
                 }
             };
 
-        if Self::flush_needs_mtime_ctime_update(dirty_state, flushed_pending)
-            && let Err(err) = Box::pin(self.update_mtime_ctime(handle.ino)).await
-        {
-            tracing::warn!(
-                fh,
-                ino = handle.ino,
-                error = %err,
-                "vfs.flush_dirty_snapshot_timestamp_failed"
-            );
-            handle.mark_write_dirty();
-            return Err(err);
+        let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+        if Self::flush_needs_mtime_ctime_update(
+            dirty_state,
+            flushed_pending,
+            write_updates_mtime_ctime,
+        ) {
+            if let Err(err) = Box::pin(self.update_mtime_ctime(handle.ino)).await {
+                tracing::warn!(
+                    fh,
+                    ino = handle.ino,
+                    error = %err,
+                    "vfs.flush_dirty_snapshot_timestamp_failed"
+                );
+                handle.mark_write_dirty();
+                return Err(err);
+            }
+        } else if flushed_pending && write_updates_mtime_ctime {
+            self.refresh_cached_handle_mtime_ctime(handle.ino);
         }
         Ok(())
     }
@@ -6895,13 +7133,20 @@ where
         };
         tracing::trace!(fh, ino = handle.ino, "vfs.flush_handle_done");
 
-        if Self::flush_needs_mtime_ctime_update(dirty_state, flushed_pending)
-            && let Err(err) = self.update_mtime_ctime(handle.ino).await
-        {
-            if dirty_state.dirty {
-                handle.mark_write_dirty();
+        let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+        if Self::flush_needs_mtime_ctime_update(
+            dirty_state,
+            flushed_pending,
+            write_updates_mtime_ctime,
+        ) {
+            if let Err(err) = self.update_mtime_ctime(handle.ino).await {
+                if dirty_state.dirty {
+                    handle.mark_write_dirty();
+                }
+                return Err(err);
             }
-            return Err(err);
+        } else if flushed_pending && write_updates_mtime_ctime {
+            self.refresh_cached_handle_mtime_ctime(handle.ino);
         }
         self.meta_layer()
             .flush_metadata()
@@ -6981,13 +7226,20 @@ where
                 return Err(VfsError::from(error));
             }
         };
-        if Self::flush_needs_mtime_ctime_update(dirty_state, flushed_pending)
-            && let Err(error) = self.update_mtime_ctime(ino as i64).await
-        {
-            if dirty_state.dirty {
-                self.state.handles.mark_write_dirty_for_inode(ino as i64);
+        let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+        if Self::flush_needs_mtime_ctime_update(
+            dirty_state,
+            flushed_pending,
+            write_updates_mtime_ctime,
+        ) {
+            if let Err(error) = self.update_mtime_ctime(ino as i64).await {
+                if dirty_state.dirty {
+                    self.state.handles.mark_write_dirty_for_inode(ino as i64);
+                }
+                return Err(error);
             }
-            return Err(error);
+        } else if flushed_pending && write_updates_mtime_ctime {
+            self.refresh_cached_handle_mtime_ctime(ino as i64);
         }
         self.meta_layer()
             .flush_metadata()
@@ -7077,19 +7329,26 @@ where
         };
         tracing::trace!(fh, ino = handle.ino, "vfs.flush_handle_done");
 
-        if Self::flush_needs_mtime_ctime_update(dirty_state, flushed_pending)
-            && let Err(err) = self.update_mtime_ctime(handle.ino).await
-        {
-            tracing::warn!(
-                fh,
-                ino = handle.ino,
-                error = %err,
-                "vfs.fsync_snapshot_timestamp_failed"
-            );
-            if dirty_state.dirty {
-                handle.mark_write_dirty();
+        let write_updates_mtime_ctime = self.meta_layer().write_updates_mtime_ctime();
+        if Self::flush_needs_mtime_ctime_update(
+            dirty_state,
+            flushed_pending,
+            write_updates_mtime_ctime,
+        ) {
+            if let Err(err) = self.update_mtime_ctime(handle.ino).await {
+                tracing::warn!(
+                    fh,
+                    ino = handle.ino,
+                    error = %err,
+                    "vfs.fsync_snapshot_timestamp_failed"
+                );
+                if dirty_state.dirty {
+                    handle.mark_write_dirty();
+                }
+                return Err(err);
             }
-            return Err(err);
+        } else if flushed_pending && write_updates_mtime_ctime {
+            self.refresh_cached_handle_mtime_ctime(handle.ino);
         }
 
         self.meta_layer()
@@ -7126,13 +7385,18 @@ where
         let handle = self
             .dir_handle(fh)
             .ok_or(VfsError::StaleNetworkFileHandle)?;
-        if let Some(source) = &handle.page_source
-            && source
+        let already_read = handle.has_been_read.swap(true, Ordering::AcqRel);
+        if let Some(source) = &handle.page_source {
+            if !already_read && source.is_locally_fresh_for_first_read() {
+                return Ok(());
+            }
+            if source
                 .revalidate_for_rewind()
                 .await
                 .map_err(|error| VfsError::from_meta(PathHint::none(), error))?
-        {
-            return Ok(());
+            {
+                return Ok(());
+            }
         }
         let memory_guard = self
             .meta_layer()

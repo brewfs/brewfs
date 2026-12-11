@@ -233,9 +233,46 @@ impl<W: WorkspaceStore + 'static> WorkspaceMountSession<W> {
     where
         W: PackedMountCatalog,
     {
+        Self::acquire_for_mount_with_mode(
+            store,
+            workspace_id,
+            holder_generation,
+            ttl,
+            heartbeat_interval,
+            operator_managed,
+            budget,
+            MountMode::Exclusive,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn acquire_for_mount_with_mode(
+        store: Arc<W>,
+        workspace_id: WorkspaceId,
+        holder_generation: u64,
+        ttl: Duration,
+        heartbeat_interval: Duration,
+        operator_managed: bool,
+        budget: Arc<SnapshotMountBudget>,
+        mount_mode: MountMode,
+    ) -> Result<Self, WorkspaceError>
+    where
+        W: PackedMountCatalog,
+    {
         store.capabilities().validate_for_v1_mount()?;
         if heartbeat_interval.is_zero() {
             return Err(WorkspaceError::Fenced);
+        }
+        if mount_mode.is_shared() {
+            return Self::acquire_shared(
+                store,
+                workspace_id,
+                holder_generation,
+                ttl,
+                heartbeat_interval,
+            )
+            .await;
         }
         let request = PackedMountSessionRequest {
             workspace_id,
@@ -278,6 +315,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMountSession<W> {
             store,
             lease,
             view,
+            mount_mode: MountMode::Exclusive,
             heartbeat: None,
             packed: Some(packed),
             validity,

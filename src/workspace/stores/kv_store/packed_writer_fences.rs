@@ -13,6 +13,14 @@ pub(super) struct OrdinaryWriterChecks {
     pub(super) _owner: Option<SnapshotOwnedPermit>,
 }
 
+pub(super) struct NativeCommitView {
+    pub(super) guard_values: Vec<Option<Vec<u8>>>,
+    pub(super) now: i64,
+    pub(super) checks: Vec<KvCheck>,
+    pub(super) writer: OrdinaryWriterChecks,
+    pub(super) derived: BTreeMap<Vec<u8>, Option<Vec<u8>>>,
+}
+
 fn absence_keys(workspace: WorkspaceId) -> [Vec<u8>; 4] {
     [
         packed_current_key(workspace),
@@ -125,6 +133,80 @@ pub(super) fn authenticate_ordinary_packed_writer(
 }
 
 impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
+    /// Read a mounted Native writer's guard, packed absence conditions, CONTROL
+    /// and derived rows in one backend snapshot. A packed binding or a larger
+    /// row uses the regular per-family reads and writer authentication.
+    pub(super) async fn native_commit_view(
+        &self,
+        workspace: WorkspaceId,
+        guard_keys: &[Vec<u8>],
+        derived_keys: &[Vec<u8>],
+    ) -> Result<Option<NativeCommitView>, WorkspaceError> {
+        let Some(budget) = self.packed_reader_pin_budget.get() else {
+            return Ok(None);
+        };
+        let Ok(owner) = budget.admit(&[(SnapshotBudgetPool::Metadata, READ_OWNER_BYTES)]) else {
+            return Ok(None);
+        };
+        let absence = absence_keys(workspace);
+        let mut keys = guard_keys.to_vec();
+        keys.extend(absence.iter().cloned());
+        keys.extend([
+            open_snapshot_key(workspace),
+            open_snapshot_recovery_key(workspace),
+        ]);
+        keys.push(CONTROL_KEY.to_vec());
+        keys.extend_from_slice(derived_keys);
+        let limits = KvReadLimits {
+            max_records: keys.len(),
+            max_key_bytes: 256,
+            // Also fits the 4 KiB native reverse-index point-read limit.
+            max_value_bytes: 4096,
+            max_total_bytes: READ_BYTES,
+            max_response_bytes: READ_BYTES,
+            max_data_requests: 1,
+        };
+        let Some((values, now)) = self
+            .backend
+            .try_get_many_with_time_bounded(&keys, limits)
+            .await?
+        else {
+            return Ok(None);
+        };
+        if values.len() != keys.len() || now <= 0 {
+            return Err(WorkspaceError::Fenced);
+        }
+        let mut values = values.into_iter();
+        let guard_values = values.by_ref().take(guard_keys.len()).collect();
+        let mut checks = Vec::with_capacity(absence.len() + 1);
+        for key in absence {
+            if values.next().flatten().is_some() {
+                return Ok(None);
+            }
+            checks.push(KvCheck {
+                key,
+                expected: None,
+            });
+        }
+        // Both open sidecars were covered by the same transport bounds as
+        // ordinary_writer_snapshot. Its unbound branch retains four absences.
+        let control = values.nth(2).flatten();
+        checks.push(KvCheck {
+            key: CONTROL_KEY.to_vec(),
+            expected: control,
+        });
+        Ok(Some(NativeCommitView {
+            guard_values,
+            now,
+            checks,
+            writer: OrdinaryWriterChecks {
+                deadline: None,
+                _owner: Some(owner),
+            },
+            derived: derived_keys.iter().cloned().zip(values).collect(),
+        }))
+    }
+
     pub(super) async fn has_packed_writer_mount_binding(
         &self,
         workspace: WorkspaceId,

@@ -129,6 +129,19 @@ pub trait MetaLayer: Send + Sync {
     /// Do `stat` but bypass the inode cache.
     async fn stat_fresh(&self, ino: i64) -> Result<Option<FileAttr>, MetaError>;
 
+    /// Whether this mount operates in `MountMode::Shared` (multi-FUSE concurrent
+    /// read/write on one workspace), requiring close-to-open validation, bounded
+    /// kernel TTLs, and synchronous flush-on-close.
+    fn shared_multi_mount(&self) -> bool {
+        false
+    }
+
+    /// Fetch fresh attributes together with an optional monotonic data version
+    /// for close-to-open page-cache invalidation checks on `open()`.
+    async fn open_stamp(&self, ino: i64) -> Result<Option<(FileAttr, Option<u64>)>, MetaError> {
+        Ok(self.stat_fresh(ino).await?.map(|attr| (attr, None)))
+    }
+
     /// Permission decisions must use attributes and ACLs from one metadata
     /// commit. Immutable layers can safely compose reads; writable ACL layers
     /// must override this method with a backend snapshot.
@@ -582,6 +595,28 @@ pub trait MetaLayer: Send + Sync {
         slice: SliceDesc,
         new_size: u64,
     ) -> Result<(), MetaError>;
+
+    /// Returns `true` when every committed `write` unconditionally updates both
+    /// `mtime` and `ctime`, even when the write does not extend file size.
+    fn write_updates_mtime_ctime(&self) -> bool {
+        false
+    }
+
+    fn supports_native_write_groups(&self) -> bool {
+        false
+    }
+
+    /// Publish every disjoint page of a single native object in one mutation.
+    /// Entries give chunk-local byte offsets in physical page order.
+    async fn write_native_group(
+        &self,
+        _ino: i64,
+        _chunk_id: u64,
+        _slice_id: u64,
+        _offsets: &[u64],
+    ) -> Result<(), MetaError> {
+        Err(MetaError::NotImplemented)
+    }
 
     // ---------- Metadata + ID utilities ----------
     async fn get_deleted_files(&self) -> Result<Vec<i64>, MetaError>;

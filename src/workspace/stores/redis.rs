@@ -179,6 +179,7 @@ for _, key in ipairs(KEYS) do
     response_bytes = response_bytes + bytes
     if bytes > maximum_value or total > maximum_total
         or response_bytes > tonumber(ARGV[4]) then
+        if ARGV[5] == '1' then return false end
         return redis.error_reply('workspace bounded value bytes exceeded')
     end
 end
@@ -261,11 +262,43 @@ struct RedisOperatorAdminIdentity {
     runtime_principal: String,
 }
 
+static CAS_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(CAS_LUA));
+static BOUNDED_TIMED_GET_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(BOUNDED_TIMED_GET_LUA));
+static BOUNDED_PREFIX_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(BOUNDED_PREFIX_LUA));
+static SMALL_EXTENT_SNAPSHOT_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(include_str!("small_extent_snapshot.lua")));
+static NATIVE_LOOKUP_SCRIPT: std::sync::LazyLock<redis::Script> =
+    std::sync::LazyLock::new(|| redis::Script::new(include_str!("native_lookup.lua")));
+
 impl RedisWorkspaceBackend {
     pub async fn connect(url: &str, namespace: &str) -> Result<Self, WorkspaceError> {
         let backend = Self::connect_read_only(url, namespace).await?;
         backend.ensure_key_index().await?;
+        backend.preload_scripts().await;
         Ok(backend)
+    }
+
+    /// Best-effort pipelined `SCRIPT LOAD` at mount startup so the first
+    /// metadata lookup/commit executes via warm `EVALSHA` without `NOSCRIPT`
+    /// fallback round trips.
+    async fn preload_scripts(&self) {
+        let mut pipe = redis::pipe();
+        for lua in [
+            CAS_LUA,
+            BOUNDED_TIMED_GET_LUA,
+            BOUNDED_PREFIX_LUA,
+            include_str!("small_extent_snapshot.lua"),
+            include_str!("native_lookup.lua"),
+        ] {
+            pipe.cmd("SCRIPT").arg("LOAD").arg(lua).ignore();
+        }
+        let mut connection = self.connection.clone();
+        if let Err(error) = pipe.query_async::<()>(&mut connection).await {
+            tracing::debug!(error = %error, "redis workspace script preload skipped (non-fatal)");
+        }
     }
 
     /// Connect without creating or migrating any namespace keys. Manager uses
@@ -414,6 +447,38 @@ impl RedisWorkspaceBackend {
         Ok(backend)
     }
 
+    async fn bounded_timed_points(
+        &self,
+        keys: &[Vec<u8>],
+        limits: KvReadLimits,
+        optional: bool,
+    ) -> Result<Option<(Vec<Option<Vec<u8>>>, i64)>, WorkspaceError> {
+        limits.validate_keys(keys)?;
+        let mut invocation = BOUNDED_TIMED_GET_SCRIPT.prepare_invoke();
+        for key in keys {
+            invocation.key(self.scoped(key));
+        }
+        invocation
+            .arg(limits.max_value_bytes)
+            .arg(limits.max_total_bytes)
+            .arg(self.prefix.len())
+            .arg(limits.max_response_bytes)
+            .arg(u8::from(optional));
+        let mut connection = self.connection.clone();
+        type TimedReply = ((i64, i64), Vec<Option<Vec<u8>>>);
+        let reply: Option<TimedReply> = invocation
+            .invoke_async(&mut connection)
+            .await
+            .map_err(backend)?;
+        let Some(((seconds, micros), values)) = reply else {
+            return Ok(None);
+        };
+        if values.len() != keys.len() {
+            return Err(backend("bounded timed GET returned a short result"));
+        }
+        Ok(Some((values, redis_time_ns(seconds, micros)?)))
+    }
+
     fn scoped(&self, key: &[u8]) -> Vec<u8> {
         let mut scoped = Vec::with_capacity(self.prefix.len() + key.len());
         scoped.extend_from_slice(&self.prefix);
@@ -456,7 +521,7 @@ impl RedisWorkspaceBackend {
         let mut connection = self.connection.clone();
         // ZRANGEBYLEX seeks strictly past the last logical key. The script
         // applies row and stored-byte limits before its first GET/RESP value.
-        let pairs: Vec<(Vec<u8>, Vec<u8>)> = redis::Script::new(BOUNDED_PREFIX_LUA)
+        let pairs: Vec<(Vec<u8>, Vec<u8>)> = BOUNDED_PREFIX_SCRIPT
             .key(self.scoped(KEY_INDEX))
             .arg(minimum)
             .arg(maximum)
@@ -503,8 +568,7 @@ impl RedisWorkspaceBackend {
         before_ns: Option<i64>,
         empty_namespace: bool,
     ) -> Result<bool, WorkspaceError> {
-        let script = redis::Script::new(CAS_LUA);
-        let mut invocation = script.prepare_invoke();
+        let mut invocation = CAS_SCRIPT.prepare_invoke();
         for check in checks {
             invocation.key(self.scoped(&check.key));
         }
@@ -701,6 +765,55 @@ impl RedisWorkspaceBackend {
 
 #[async_trait]
 impl WorkspaceKvBackend for RedisWorkspaceBackend {
+    async fn small_extent_snapshot(
+        &self,
+        generations: &[Vec<u8>],
+        prefixes: &[Vec<u8>],
+    ) -> Result<Option<super::kv_backend::SmallExtentSnapshot>, WorkspaceError> {
+        if !(1..=2).contains(&prefixes.len())
+            || generations.len() != prefixes.len()
+            || generations.iter().any(|key| key.len() > 128)
+            || prefixes
+                .iter()
+                .any(|prefix| prefix.is_empty() || prefix.len() > 128)
+        {
+            return Ok(None);
+        }
+        let mut request = SMALL_EXTENT_SNAPSHOT_SCRIPT.prepare_invoke();
+        request.key(self.scoped(KEY_INDEX));
+        for key in generations {
+            request.key(self.scoped(key));
+        }
+        request.arg(self.prefix.len());
+        for prefix in prefixes {
+            let scoped = self.scoped(prefix);
+            let Some(end) = prefix_range_end(&scoped) else {
+                return Ok(None);
+            };
+            request
+                .arg([b"[".as_slice(), &scoped].concat())
+                .arg([b"(".as_slice(), &end].concat());
+        }
+        type Layer = (Option<Vec<u8>>, Vec<(Vec<u8>, Vec<u8>)>);
+        let reply: Option<Vec<Layer>> = request
+            .invoke_async(&mut self.connection.clone())
+            .await
+            .map_err(backend)?;
+        Ok(reply.map(|layers| {
+            layers
+                .into_iter()
+                .map(|(generation, rows)| {
+                    (
+                        generation,
+                        rows.into_iter()
+                            .map(|(key, value)| KvEntry { key, value })
+                            .collect(),
+                    )
+                })
+                .collect()
+        }))
+    }
+
     async fn authenticate_gc_admin(&self) -> Result<(), WorkspaceError> {
         let identity =
             self.operator_admin
@@ -713,6 +826,53 @@ impl WorkspaceKvBackend for RedisWorkspaceBackend {
         authenticate_principal(&mut connection, &identity.admin_principal).await
     }
     fn supports_consistent_reads(&self) -> bool {
+        true
+    }
+    fn single_request_permission_snapshot(&self) -> bool {
+        true
+    }
+    async fn native_lookup_values(
+        &self,
+        keys: &super::kv_backend::NativeLookupKeys,
+    ) -> Result<Option<super::kv_backend::NativeLookupValues>, WorkspaceError> {
+        let mut request = NATIVE_LOOKUP_SCRIPT.prepare_invoke();
+        for key in keys.dentries.iter().chain(&keys.layers) {
+            request.key(self.scoped(key));
+        }
+        request.arg(keys.name_len);
+        for (inode, xattr) in keys.inode_prefixes.iter().zip(&keys.xattr_prefixes) {
+            request.arg(self.scoped(inode)).arg(self.scoped(xattr));
+        }
+        for suffix in &keys.acl_suffixes {
+            request.arg(suffix);
+        }
+        type Reply = (Vec<Option<Vec<u8>>>, Option<Vec<u8>>, Vec<Option<Vec<u8>>>);
+        let reply: Option<Reply> = request
+            .invoke_async(&mut self.connection.clone())
+            .await
+            .map_err(backend)?;
+        let Some((dentries, hint, rows)) = reply else {
+            return Ok(None);
+        };
+        if dentries.len() != 2 {
+            return Err(backend("short Native lookup dentry response"));
+        }
+        let target = match hint {
+            Some(hint) => {
+                let ino = i64::from_le_bytes(
+                    hint.try_into()
+                        .map_err(|_| backend("invalid Native lookup inode hint"))?,
+                );
+                Some((ino, rows))
+            }
+            None => None,
+        };
+        Ok(Some(super::kv_backend::NativeLookupValues {
+            dentries,
+            target,
+        }))
+    }
+    fn supports_timed_point_prefetch(&self) -> bool {
         true
     }
     // BOUNDED_PREFIX_LUA is one ZRANGEBYLEX ... LIMIT max_records inside a
@@ -785,26 +945,17 @@ impl WorkspaceKvBackend for RedisWorkspaceBackend {
         keys: &[Vec<u8>],
         limits: KvReadLimits,
     ) -> Result<(Vec<Option<Vec<u8>>>, i64), WorkspaceError> {
-        limits.validate_keys(keys)?;
-        let script = redis::Script::new(BOUNDED_TIMED_GET_LUA);
-        let mut invocation = script.prepare_invoke();
-        for key in keys {
-            invocation.key(self.scoped(key));
-        }
-        invocation
-            .arg(limits.max_value_bytes)
-            .arg(limits.max_total_bytes)
-            .arg(self.prefix.len())
-            .arg(limits.max_response_bytes);
-        let mut connection = self.connection.clone();
-        let ((seconds, micros), values): ((i64, i64), Vec<Option<Vec<u8>>>) = invocation
-            .invoke_async(&mut connection)
-            .await
-            .map_err(backend)?;
-        if values.len() != keys.len() {
-            return Err(backend("bounded timed GET returned a short result"));
-        }
-        Ok((values, redis_time_ns(seconds, micros)?))
+        self.bounded_timed_points(keys, limits, false)
+            .await?
+            .ok_or_else(|| backend("bounded timed GET returned no result"))
+    }
+
+    async fn try_get_many_with_time_bounded(
+        &self,
+        keys: &[Vec<u8>],
+        limits: KvReadLimits,
+    ) -> Result<Option<(Vec<Option<Vec<u8>>>, i64)>, WorkspaceError> {
+        self.bounded_timed_points(keys, limits, true).await
     }
 
     async fn get_many_with_time(
@@ -1361,5 +1512,271 @@ mod tests {
             (None, None),
             "Redis Lua error left half a permission update"
         );
+    }
+
+    #[tokio::test]
+    #[ignore = "requires BREWFS_TEST_REDIS_URL"]
+    async fn real_redis_optional_bounded_timed_points_fallback_only_for_oversize() {
+        let url = std::env::var("BREWFS_TEST_REDIS_URL").unwrap();
+        let namespace = format!("kv-optional-points-{}", uuid::Uuid::new_v4().simple());
+        let backend = RedisWorkspaceBackend::connect(&url, &namespace)
+            .await
+            .unwrap();
+        let present = b"point/present".to_vec();
+        let missing = b"point/missing".to_vec();
+        let oversized = b"point/oversized".to_vec();
+        let wrong_type = b"point/wrong-type".to_vec();
+        let unrelated = b"unrelated/record".to_vec();
+        let limits = KvReadLimits {
+            max_records: 4,
+            max_key_bytes: 64,
+            max_value_bytes: 4,
+            max_total_bytes: 512,
+            max_response_bytes: 4096,
+            max_data_requests: 4,
+        };
+
+        let result = std::panic::AssertUnwindSafe(async {
+            backend
+                .compare_and_swap(
+                    &[],
+                    &[
+                        KvWrite::Put {
+                            key: present.clone(),
+                            value: vec![0x2a; 4],
+                        },
+                        KvWrite::Put {
+                            key: unrelated.clone(),
+                            value: b"unrelated-before".to_vec(),
+                        },
+                    ],
+                )
+                .await?;
+
+            // Preserve request order, including the missing key, and return
+            // the Redis TIME captured atomically with the values.
+            let (values, now) = backend
+                .try_get_many_with_time_bounded(&[missing.clone(), present.clone()], limits)
+                .await?
+                .expect("within-budget Redis point read should be available");
+            assert_eq!(values, vec![None, Some(vec![0x2a; 4])]);
+            assert!(now > 0);
+
+            backend
+                .compare_and_swap(
+                    &[],
+                    &[KvWrite::Put {
+                        key: oversized.clone(),
+                        value: vec![0x7f; 5],
+                    }],
+                )
+                .await?;
+            assert!(
+                backend
+                    .try_get_many_with_time_bounded(&[missing.clone(), oversized.clone()], limits)
+                    .await?
+                    .is_none()
+            );
+            assert!(
+                backend
+                    .get_many_consistent_with_time_bounded(
+                        &[missing.clone(), oversized.clone()],
+                        limits,
+                    )
+                    .await
+                    .is_err()
+            );
+            assert_eq!(
+                backend.get(&unrelated).await?,
+                Some(b"unrelated-before".to_vec()),
+                "optional and required reads must leave unrelated rows unchanged"
+            );
+
+            // A Redis type error is a backend failure, not a size fallback.
+            let mut connection = backend.connection.clone();
+            redis::cmd("LPUSH")
+                .arg(backend.scoped(&wrong_type))
+                .arg(b"list-member")
+                .query_async::<i64>(&mut connection)
+                .await
+                .map_err(super::backend)?;
+            assert!(matches!(
+                backend
+                    .try_get_many_with_time_bounded(std::slice::from_ref(&wrong_type), limits)
+                    .await,
+                Err(WorkspaceError::Backend(_))
+            ));
+
+            assert!(
+                backend
+                    .compare_and_swap(
+                        &[KvCheck {
+                            key: unrelated.clone(),
+                            expected: Some(b"unrelated-before".to_vec()),
+                        }],
+                        &[KvWrite::Put {
+                            key: unrelated.clone(),
+                            value: b"unrelated-after".to_vec(),
+                        }],
+                    )
+                    .await?
+            );
+            assert_eq!(
+                backend.get(&unrelated).await?,
+                Some(b"unrelated-after".to_vec()),
+                "the optional point-read path must not affect later unrelated CAS writes"
+            );
+            Ok::<(), WorkspaceError>(())
+        })
+        .catch_unwind()
+        .await;
+
+        let mut connection = backend.connection.clone();
+        let mut cleanup = redis::cmd("DEL");
+        cleanup
+            .arg(backend.scoped(KEY_INDEX))
+            .arg(backend.scoped(KEY_INDEX_READY));
+        for key in [&present, &missing, &oversized, &wrong_type, &unrelated] {
+            cleanup.arg(backend.scoped(key));
+        }
+        let cleanup_result: Result<(), redis::RedisError> =
+            cleanup.query_async(&mut connection).await;
+        cleanup_result.unwrap();
+        result.unwrap().unwrap();
+    }
+
+    #[tokio::test]
+    #[ignore = "requires BREWFS_TEST_REDIS_URL"]
+    async fn real_redis_small_extent_snapshot_decodes_layers_and_falls_back_at_five_rows() {
+        let namespace = format!("small-snapshot-{}", uuid::Uuid::new_v4().simple());
+        let cleanup_backend = RedisWorkspaceBackend::connect(
+            &std::env::var("BREWFS_TEST_REDIS_URL").unwrap(),
+            &namespace,
+        )
+        .await
+        .unwrap();
+        let backend = super::super::local_metadata::LocalMetadataBackend::new(
+            cleanup_backend.clone(),
+            None,
+            namespace.as_bytes(),
+        )
+        .await
+        .unwrap();
+        let [ga, gb, missing] = [
+            b"gen/a".to_vec(),
+            b"gen/b".to_vec(),
+            b"gen/missing".to_vec(),
+        ];
+        let [pa, pb, pc] = [
+            b"extent/a/".to_vec(),
+            b"extent/b/".to_vec(),
+            b"extent/cap/".to_vec(),
+        ];
+        let a = vec![
+            (b"extent/a/z".to_vec(), b"az".to_vec()),
+            (b"extent/a/a".to_vec(), b"aa".to_vec()),
+        ];
+        let b = vec![
+            (b"extent/b/y".to_vec(), b"by".to_vec()),
+            (b"extent/b/x".to_vec(), b"bx".to_vec()),
+        ];
+        let cap = (0_u8..4)
+            .map(|i| (format!("extent/cap/{i}").into_bytes(), vec![i]))
+            .collect::<Vec<_>>();
+        let entries = |rows: &[(Vec<u8>, Vec<u8>)]| {
+            let mut page = rows
+                .iter()
+                .map(|(key, value)| KvEntry {
+                    key: key.clone(),
+                    value: value.clone(),
+                })
+                .collect::<Vec<_>>();
+            page.sort_by(|left, right| left.key.cmp(&right.key));
+            page
+        };
+        let mut rows = a.iter().chain(&b).chain(&cap).cloned().collect::<Vec<_>>();
+        rows.extend([
+            (ga.clone(), b"generation-a".to_vec()),
+            (gb.clone(), b"generation-b".to_vec()),
+        ]);
+        let writes = rows
+            .iter()
+            .map(|(key, value)| KvWrite::Put {
+                key: key.clone(),
+                value: value.clone(),
+            })
+            .collect::<Vec<_>>();
+        let result = std::panic::AssertUnwindSafe(async {
+            assert!(backend.compare_and_swap(&[], &writes).await.unwrap());
+            let zero = backend.small_extent_snapshot(&[], &[]).await.unwrap();
+            let one = backend
+                .small_extent_snapshot(std::slice::from_ref(&missing), std::slice::from_ref(&pa))
+                .await
+                .unwrap();
+            let two = backend
+                .small_extent_snapshot(&[gb.clone(), ga.clone()], &[pb.clone(), pa.clone()])
+                .await
+                .unwrap();
+            let four = backend
+                .small_extent_snapshot(std::slice::from_ref(&ga), std::slice::from_ref(&pc))
+                .await
+                .unwrap();
+            assert_eq!(zero, None);
+            assert_eq!(one, Some(vec![(None, entries(&a))]));
+            assert_eq!(
+                two,
+                Some(vec![
+                    (Some(b"generation-b".to_vec()), entries(&b)),
+                    (Some(b"generation-a".to_vec()), entries(&a)),
+                ])
+            );
+            assert_eq!(
+                four,
+                Some(vec![(Some(b"generation-a".to_vec()), entries(&cap))])
+            );
+            let fifth = (b"extent/cap/4".to_vec(), vec![4_u8]);
+            assert!(
+                backend
+                    .compare_and_swap(
+                        &[],
+                        &[KvWrite::Put {
+                            key: fifth.0.clone(),
+                            value: fifth.1
+                        }]
+                    )
+                    .await
+                    .unwrap()
+            );
+            assert_eq!(
+                backend
+                    .small_extent_snapshot(std::slice::from_ref(&ga), std::slice::from_ref(&pc))
+                    .await
+                    .unwrap(),
+                None
+            );
+            Ok::<(), WorkspaceError>(())
+        })
+        .catch_unwind()
+        .await;
+        let mut cleanup = vec![
+            cleanup_backend.scoped(KEY_INDEX),
+            cleanup_backend.scoped(KEY_INDEX_READY),
+        ];
+        cleanup.extend(rows.iter().map(|(key, _)| cleanup_backend.scoped(key)));
+        cleanup.extend([
+            cleanup_backend.scoped(b"extent/cap/4"),
+            cleanup_backend.scoped(&missing),
+        ]);
+        let mut connection = cleanup_backend.connection.clone();
+        redis::cmd("DEL")
+            .arg(cleanup)
+            .query_async::<()>(&mut connection)
+            .await
+            .unwrap();
+        match result {
+            Ok(Ok(())) => {}
+            Ok(Err(error)) => panic!("snapshot test failed: {error:?}"),
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
     }
 }

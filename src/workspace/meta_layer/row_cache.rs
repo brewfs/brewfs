@@ -84,11 +84,9 @@ impl RowBudget {
         false
     }
 
-    // Keep compatibility with toolchains predating AtomicU64::try_update.
-    #[allow(deprecated)]
     fn admit(self: &Arc<Self>, bytes: u64) -> Option<Charge> {
         self.used
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
                 used.checked_add(bytes).filter(|next| *next <= self.limit)
             })
             .ok()?;
@@ -182,6 +180,7 @@ impl ReadViewKey {
 pub(super) enum RowKey {
     Inode(i64),
     Dentry(i64, Vec<u8>),
+    Directory([LayerId; 2], i64),
     Xattr(i64, Vec<u8>),
     Permission(i64),
     Paths(i64),
@@ -357,6 +356,11 @@ impl DerefMut for Rows {
 pub(crate) struct LeaseLocalFence {
     pub(super) cache: Arc<UpperRowCache>,
     pub(super) validity: Arc<crate::workspace::lifecycle::LeaseValidity>,
+    pub(super) untouched_ticket: Option<RowTicket>,
+    pub(super) upper_touched: Option<(
+        Arc<super::UpperTouchedTracker>,
+        crate::workspace::ids::LayerId,
+    )>,
 }
 
 impl LeaseLocalFence {
@@ -365,6 +369,18 @@ impl LeaseLocalFence {
         ino: i64,
         expected: &[crate::workspace::model::InodeDelta],
     ) -> bool {
+        if ino != 1 && expected.is_empty() {
+            if let Some(ticket) = self.untouched_ticket {
+                return self.cache.ticket_is_current(ticket) && self.validity.authoritative();
+            }
+            if let Some((tracker, head_id)) = &self.upper_touched
+                && tracker.is_inode_and_extent_untouched(*head_id, ino)
+                && self.cache.is_authoritative()
+                && self.validity.authoritative()
+            {
+                return true;
+            }
+        }
         let same = matches!(
             self.cache.get(&RowKey::Inode(ino)),
             Some(RowValue::Inode(rows)) if rows.as_slice() == expected
@@ -544,6 +560,14 @@ impl UpperRowCache {
 
     pub(super) fn ticket(&self) -> RowTicket {
         RowTicket(self.generation.load(Ordering::Acquire))
+    }
+
+    pub(super) fn is_authoritative(&self) -> bool {
+        self.authoritative()
+    }
+
+    pub(super) fn ticket_is_current(&self, ticket: RowTicket) -> bool {
+        self.authoritative() && self.generation.load(Ordering::SeqCst) == ticket.0
     }
 
     fn evict_for_admission(&self, rows: &mut Rows) -> bool {

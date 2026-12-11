@@ -25,18 +25,22 @@ impl std::ops::Deref for MutationVersion {
 }
 
 impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
-    /// Native open copies one inode back: its policy and commit version must
-    /// come from the same atomic target snapshot, not a separate root read.
-    /// The caller awaits this inside its retry body so a backend Busy result
-    /// retains the target permission read's existing retry behavior.
-    pub(super) async fn retain_native_open_mutation(
+    /// Native inode mutations read the target and its version in one snapshot.
+    /// Packed mutations retain their version guard through the target read and commit.
+    pub(super) async fn retain_inode_mutation(
         &self,
         ino: i64,
+        packed_version: Option<MutationVersion>,
     ) -> Result<(MutationVersion, PermissionInode), MetaError> {
+        if let Some(version) = packed_version {
+            let permission = self.permission_inode(&version, ino).await?;
+            return Ok((version, permission));
+        }
         if self.packed_lower().is_some() {
             return Err(workspace_to_meta(WorkspaceError::Fenced));
         }
-        let snapshot = self.permission_snapshot(vec![ino], None).await?;
+        self.reset_shared_row_checks();
+        let snapshot = self.permission_snapshot_once(vec![ino], None).await?;
         let permission = Self::decode_permission_inode(&snapshot, ino)?;
         Ok((
             MutationVersion {
@@ -49,6 +53,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
     }
 
     pub(super) async fn retain_mutation_version(&self) -> Result<MutationVersion, MetaError> {
+        self.reset_shared_row_checks();
         if let Some(lower) = self.packed_lower() {
             if !self.store.supports_packed_permissions() {
                 return Err(MetaError::NotSupported(
@@ -69,6 +74,18 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                 _permit: Some(permit),
                 _reader: None,
             });
+        }
+        if self.lease_validity.is_some() && self.row_caches_authoritative() {
+            let guard = self.guard().await;
+            if let Some(head) = self.store.take_committed_head(guard.expected_head_layer_id)
+                && let [_, base] = self.chain().await?.as_slice()
+            {
+                return Ok(MutationVersion {
+                    layers: [head, base.clone()],
+                    _permit: None,
+                    _reader: None,
+                });
+            }
         }
         let layers = self
             .permission_snapshot(vec![self.root_ino()], None)
@@ -113,6 +130,17 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         inodes: Vec<i64>,
         dentry: Option<(i64, Vec<u8>)>,
     ) -> Result<PermissionSnapshot, MetaError> {
+        self.merged_packed_permission_snapshot_with_mode(lower, inodes, dentry, None)
+            .await
+    }
+
+    pub(super) async fn merged_packed_permission_snapshot_with_mode(
+        &self,
+        lower: &WorkspacePackedLower,
+        inodes: Vec<i64>,
+        dentry: Option<(i64, Vec<u8>)>,
+        per_entity_untouched_layers: Option<[LayerRecord; 2]>,
+    ) -> Result<PermissionSnapshot, MetaError> {
         let _permit = lower
             .budget
             .admit(&[(SnapshotBudgetPool::Metadata, FROZEN_SNAPSHOT_BYTES)])
@@ -123,7 +151,7 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         let query = PermissionSnapshotQuery {
             layer_ids: [guard.expected_head_layer_id, lower.binding.base_layer_id],
             inodes: inodes.clone(),
-            dentry,
+            dentry: dentry.clone(),
         };
         if [chain[0].layer_id, chain[1].layer_id] != query.layer_ids {
             return Err(workspace_to_meta(WorkspaceError::Fenced));
@@ -135,105 +163,156 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         }
         // One atomic native row read. Every mutation built on these layers
         // re-authenticates binding, head and lease in its CAS.
-        let before = self
-            .store
-            .read_permission_snapshot(query.clone())
-            .await
-            .map_err(workspace_to_meta)?;
-        let mut merged = before.clone();
-        for ino in inodes {
-            let state = resolve_inode_state(&before.layers, &before.inodes, ino)
-                .map_err(workspace_to_meta)?;
-            if matches!(state, Resolution::Masked) {
-                continue;
-            }
-            let needs_inode = matches!(state, Resolution::Absent);
-            // Immutable lower inputs come from binding-lifetime memos; the
-            // same conditions as before decide what is read.
-            let hot = if needs_inode {
-                lower.inode_hot(ino).await?
-            } else {
-                None
-            };
-            if needs_inode && hot.is_none() {
-                continue;
-            }
-            let mut needs_cold = needs_inode;
-            for name in [ACCESS_XATTR, DEFAULT_XATTR, b"system.brewfs.acl".as_slice()] {
-                needs_cold |= matches!(
-                    resolve_xattr_state(&before.layers, &before.xattrs, ino, name)
-                        .map_err(workspace_to_meta)?,
-                    Resolution::Absent
-                );
-            }
-            let cold = if needs_cold {
-                lower.inode_cold(ino).await?
-            } else {
-                None
-            };
-            if let Some(hot) = &hot {
-                let attr = &hot.attr;
-                if attr.ino != ino {
-                    return Err(MetaError::Internal("packed copy-up inode identity".into()));
+        let mut used_untouched = if let Some(ref layers) = per_entity_untouched_layers {
+            self.packed_permission_targets_upper_empty(layers, &inodes, dentry.as_ref())
+                .await
+        } else {
+            self.packed_upper_proven_root_only(&chain) && inodes.iter().all(|&ino| ino != 1)
+        };
+        loop {
+            let before = if used_untouched {
+                PermissionSnapshot {
+                    layers: per_entity_untouched_layers
+                        .clone()
+                        .unwrap_or_else(|| [chain[0].clone(), chain[1].clone()]),
+                    inodes: Vec::new(),
+                    xattrs: Vec::new(),
+                    dentries: Vec::new(),
                 }
-                let target = cold.as_ref().and_then(|value| value.symlink_target.clone());
-                if attr.kind == FileType::Symlink
-                    && target
-                        .as_ref()
-                        .is_none_or(|value| value.len() as u64 != attr.size)
-                {
-                    return Err(MetaError::Internal(
-                        "packed copy-up symlink target/size".into(),
-                    ));
+            } else {
+                self.store
+                    .read_permission_snapshot(query.clone())
+                    .await
+                    .map_err(workspace_to_meta)?
+            };
+            let mut merged = before.clone();
+            for &ino in &inodes {
+                let state = resolve_inode_state(&before.layers, &before.inodes, ino)
+                    .map_err(workspace_to_meta)?;
+                if matches!(state, Resolution::Masked) {
+                    continue;
                 }
-                merged.inodes.push(InodeDelta {
-                    layer_id: lower.binding.base_layer_id,
-                    ino,
-                    state: InodeState::Present,
-                    kind: file_type_code(attr.kind),
-                    size: attr.size,
-                    mode: attr.mode,
-                    uid: attr.uid,
-                    gid: attr.gid,
-                    rdev: attr.rdev,
-                    nlink: attr.nlink,
-                    atime_ns: attr.atime,
-                    mtime_ns: attr.mtime,
-                    ctime_ns: attr.ctime,
-                    symlink_target: target,
-                    parent_hint: hot.parent_hint,
-                    // The immutable packed format has no native data_version.
-                    // Zero is the initial overlay version; current binding and
-                    // head sequence independently fence every read generation.
-                    data_version: 0,
-                    sequence: 0,
-                });
-            }
-            if let Some(cold) = &cold {
+                let needs_inode = matches!(state, Resolution::Absent);
+                // Immutable lower inputs come from binding-lifetime memos; the
+                // same conditions as before decide what is read.
+                let hot = if needs_inode {
+                    lower.inode_hot(ino).await?
+                } else {
+                    None
+                };
+                if needs_inode && hot.is_none() {
+                    continue;
+                }
+                let mut needs_cold = needs_inode;
                 for name in [ACCESS_XATTR, DEFAULT_XATTR, b"system.brewfs.acl".as_slice()] {
-                    match resolve_xattr_state(&before.layers, &before.xattrs, ino, name)
-                        .map_err(workspace_to_meta)?
+                    needs_cold |= matches!(
+                        resolve_xattr_state(&before.layers, &before.xattrs, ino, name)
+                            .map_err(workspace_to_meta)?,
+                        Resolution::Absent
+                    );
+                }
+                let cold = if needs_cold {
+                    lower.inode_cold(ino).await?
+                } else {
+                    None
+                };
+                if let Some(hot) = &hot {
+                    let attr = &hot.attr;
+                    if attr.ino != ino {
+                        return Err(MetaError::Internal("packed copy-up inode identity".into()));
+                    }
+                    let target = cold.as_ref().and_then(|value| value.symlink_target.clone());
+                    if attr.kind == FileType::Symlink
+                        && target
+                            .as_ref()
+                            .is_none_or(|value| value.len() as u64 != attr.size)
                     {
-                        Resolution::Present(_) | Resolution::Masked => {}
-                        Resolution::Absent => {
-                            if let Some((_, value)) =
-                                cold.xattrs.iter().find(|(stored, _)| stored == name)
-                            {
-                                merged.xattrs.push(XattrDelta {
-                                    layer_id: lower.binding.base_layer_id,
-                                    ino,
-                                    name: name.to_vec(),
-                                    op: ValueOp::Put,
-                                    value: Some(value.clone()),
-                                    sequence: 0,
-                                });
+                        return Err(MetaError::Internal(
+                            "packed copy-up symlink target/size".into(),
+                        ));
+                    }
+                    merged.inodes.push(InodeDelta {
+                        layer_id: lower.binding.base_layer_id,
+                        ino,
+                        state: InodeState::Present,
+                        kind: file_type_code(attr.kind),
+                        size: attr.size,
+                        mode: attr.mode,
+                        uid: attr.uid,
+                        gid: attr.gid,
+                        rdev: attr.rdev,
+                        nlink: attr.nlink,
+                        atime_ns: attr.atime,
+                        mtime_ns: attr.mtime,
+                        ctime_ns: attr.ctime,
+                        symlink_target: target,
+                        parent_hint: hot.parent_hint,
+                        // The immutable packed format has no native data_version.
+                        // Zero is the initial overlay version; current binding and
+                        // head sequence independently fence every read generation.
+                        data_version: 0,
+                        sequence: 0,
+                    });
+                }
+                if let Some(cold) = &cold {
+                    for name in [ACCESS_XATTR, DEFAULT_XATTR, b"system.brewfs.acl".as_slice()] {
+                        match resolve_xattr_state(&before.layers, &before.xattrs, ino, name)
+                            .map_err(workspace_to_meta)?
+                        {
+                            Resolution::Present(_) | Resolution::Masked => {}
+                            Resolution::Absent => {
+                                if let Some((_, value)) =
+                                    cold.xattrs.iter().find(|(stored, _)| stored == name)
+                                {
+                                    merged.xattrs.push(XattrDelta {
+                                        layer_id: lower.binding.base_layer_id,
+                                        ino,
+                                        name: name.to_vec(),
+                                        op: ValueOp::Put,
+                                        value: Some(value.clone()),
+                                        sequence: 0,
+                                    });
+                                }
                             }
                         }
                     }
                 }
             }
+            if used_untouched {
+                let still_untouched = if let Some(ref layers) = per_entity_untouched_layers {
+                    self.packed_permission_targets_upper_empty(layers, &inodes, dentry.as_ref())
+                        .await
+                } else {
+                    self.packed_upper_proven_root_only(&chain)
+                };
+                if !still_untouched {
+                    used_untouched = false;
+                    continue;
+                }
+            }
+            return Ok(merged);
         }
-        Ok(merged)
+    }
+
+    async fn packed_permission_targets_upper_empty(
+        &self,
+        layers: &[LayerRecord],
+        inodes: &[i64],
+        dentry: Option<&(i64, Vec<u8>)>,
+    ) -> bool {
+        for &ino in inodes {
+            if !self.packed_inode_upper_empty(layers, ino).await
+                || !self.packed_xattr_upper_empty(layers, ino).await
+            {
+                return false;
+            }
+        }
+        if let Some((parent, _)) = dentry
+            && !self.packed_dir_upper_empty(layers, *parent).await
+        {
+            return false;
+        }
+        true
     }
 
     pub(super) async fn commit_versioned_mutation(
@@ -273,6 +352,14 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         request: VersionedMutation,
         written: super::RowsWritten,
     ) -> Result<super::super::catalog::MutationResult, WorkspaceError> {
+        self.head_layer_touched
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        self.upper_touched.record_mutation(&request);
+        for inode in &request.inodes {
+            if inode.state == InodeState::Present && inode.nlink == 0 {
+                self.open_unlinked_inodes.insert(inode.ino);
+            }
+        }
         // Before and after: an uncertain/failed commit may still have
         // applied, and no concurrent read may cache pre-commit rows. Only
         // the keys this commit writes are dropped.
@@ -283,8 +370,19 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         let namespace_write = written
             .directory_entries
             .then(|| self.namespace_epoch.begin_write());
+        let expected_head_id = request.expected_layers[0].layer_id;
+        let expected_next_seq = request.expected_layers[0].next_sequence;
         self.invalidate_rows_written(&written);
-        let result = if let Some(lower) = self.packed_lower() {
+        let result = if self.mount_mode.is_shared() {
+            let row_checks = self.take_shared_row_checks();
+            self.store
+                .apply_shared_versioned_mutation(super::super::catalog::SharedVersionedMutation {
+                    mutation: request,
+                    row_checks,
+                    packed_binding: self.packed_lower().map(|lower| lower.binding.clone()),
+                })
+                .await
+        } else if let Some(lower) = self.packed_lower() {
             self.store
                 .apply_packed_versioned_mutation(request, lower.binding.clone())
                 .await
@@ -292,8 +390,25 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             self.store.apply_versioned_mutation(request).await
         };
         self.invalidate_rows_written(&written);
-        if matches!(&result, Ok(_) | Err(WorkspaceError::Busy)) {
-            cache_commit.resolved();
+        match &result {
+            Ok(mutation) => {
+                let committed_next_seq = mutation
+                    .last_sequence
+                    .map_or(expected_next_seq, |last| last.saturating_add(1));
+                self.local_head_progress.lock().unwrap().record_commit(
+                    expected_head_id,
+                    expected_next_seq,
+                    committed_next_seq,
+                );
+                cache_commit.resolved();
+            }
+            Err(WorkspaceError::Busy) => {
+                cache_commit.resolved();
+            }
+            Err(_) => {
+                self.upper_touched.poison();
+                self.local_head_progress.lock().unwrap().clear();
+            }
         }
         if let Some(namespace_write) = namespace_write {
             match &result {

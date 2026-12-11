@@ -58,12 +58,20 @@ pub async fn fork<W: WorkspaceStore + 'static>(
     count: usize,
     owner: Option<String>,
     data_config: &Path,
+    shared_bucket: bool,
 ) -> anyhow::Result<Vec<WorkspaceRecord>> {
-    let config = config(data_config)?;
+    let config = if shared_bucket {
+        None
+    } else {
+        Some(config(data_config)?)
+    };
     let mut rows = Vec::with_capacity(count);
     for _ in 0..count {
         let workspace_id = WorkspaceId::new();
-        let upper_bucket = create(&config, workspace_id).await?;
+        let upper_bucket = match &config {
+            Some(cfg) => create(cfg, workspace_id).await?,
+            None => None,
+        };
         rows.push(
             store
                 .create_workspace(CreateWorkspace {

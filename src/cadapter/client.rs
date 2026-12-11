@@ -27,6 +27,10 @@ pub trait ObjectBackend: Send + Sync {
         anyhow::bail!("object backend does not support bucket selection")
     }
 
+    /// Best-effort mount-time connection warmup (e.g. HTTP/TCP pool priming via
+    /// `HeadBucket` for S3). Backends that need no warmup leave this as a no-op.
+    async fn warm_connection(&self) {}
+
     /// Coalesce cold block reads when the backend layout favors whole objects.
     fn prefers_full_object_reads(&self) -> bool {
         false
@@ -377,6 +381,9 @@ impl<B: ObjectBackend> ObjectClient<B> {
     }
     pub fn set_bucket(&self, bucket: &str) -> anyhow::Result<()> {
         self.backend.set_bucket(bucket)
+    }
+    pub async fn warm_connection(&self) {
+        self.backend.warm_connection().await;
     }
     pub(crate) fn prefers_full_object_reads(&self) -> bool {
         self.backend.prefers_full_object_reads()

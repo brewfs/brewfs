@@ -1016,16 +1016,13 @@ where
                 "fuse.write -> write_ino (cache)"
             );
             let written = self
-                .write_cached_ino(ino as i64, offset, data, req.unique)
+                .write_cached_ino_for_handle(ino as i64, fh, offset, data, req.unique)
                 .await
                 .map_err(Into::<Errno>::into)
                 .inspect_err(|_error| {
                     #[cfg(test)]
                     diagnostic("fuse-cache-error", Some(*_error));
                 })?;
-            if fh != 0 && written > 0 {
-                self.mark_handle_write_dirty(fh);
-            }
             written as u32
         } else if fh != 0 {
             #[cfg(test)]
@@ -1428,7 +1425,19 @@ where
         _lock_owner: u64,
     ) -> FuseResult<ReplyDirectoryPlus<BoxStream<'a, FuseResult<DirectoryEntryPlus>>>> {
         debug!(unique = req.unique, ino, fh, offset, "fuse.readdirplus");
-        let ttl = self.permission_cache_ttl();
+        let configured_ttl = self.configured_fuse_cache_ttl();
+        let fenced_deadline = if !configured_ttl.is_zero()
+            && self.meta_layer().posix_acl_capability()
+                == crate::meta::layer::PosixAclCapability::ReadWrite
+        {
+            self.meta_layer()
+                .kernel_metadata_cache_deadline(configured_ttl)
+                .await
+                .map_err(|error| Errno::from(VfsError::from_meta(PathHint::none(), error)))?
+        } else {
+            None
+        };
+        let base_ttl = self.permission_cache_ttl();
         let reply_guard = Filesystem::reserve_reply_memory(self, 256 * 1024)?;
         let mut all: Vec<DirectoryEntryPlus> = Vec::new();
 
@@ -1483,8 +1492,8 @@ where
                     name: OsString::from("."),
                     offset: 1,
                     attr: fattr,
-                    entry_ttl: ttl,
-                    attr_ttl: ttl,
+                    entry_ttl: base_ttl,
+                    attr_ttl: base_ttl,
                 });
             } else {
                 return Err(libc::ENOENT.into());
@@ -1502,8 +1511,8 @@ where
                     name: OsString::from(".."),
                     offset: 2,
                     attr: f,
-                    entry_ttl: ttl,
-                    attr_ttl: ttl,
+                    entry_ttl: base_ttl,
+                    attr_ttl: base_ttl,
                 });
             }
         } else if fh != 0 && include_dotdot_only {
@@ -1520,8 +1529,8 @@ where
                     name: OsString::from(".."),
                     offset: 2,
                     attr: f,
-                    entry_ttl: ttl,
-                    attr_ttl: ttl,
+                    entry_ttl: base_ttl,
+                    attr_ttl: base_ttl,
                 });
             }
         }
@@ -1554,8 +1563,17 @@ where
             }
         };
 
-        for (i, e) in entries.iter().enumerate() {
-            let Some(cattr) = self.stat_ino(e.ino).await else {
+        let child_inodes: Vec<i64> = entries.iter().map(|e| e.ino).collect();
+        let child_attrs: Vec<_> = {
+            use futures_util::StreamExt as _;
+            stream::iter(child_inodes)
+                .map(|child_ino| async move { self.stat_ino(child_ino).await })
+                .buffered(32)
+                .collect()
+                .await
+        };
+        for ((i, e), cattr_opt) in entries.iter().enumerate().zip(child_attrs) {
+            let Some(cattr) = cattr_opt else {
                 continue;
             };
             let fattr = vfs_to_fuse_attr(&cattr, &req, self.blocks_for_attr(&cattr));
@@ -1566,9 +1584,20 @@ where
                 name: os_string_from_raw_name(&e.name),
                 offset: (entries_offset + i as u64 + 3) as i64,
                 attr: fattr,
-                entry_ttl: ttl,
-                attr_ttl: ttl,
+                entry_ttl: base_ttl,
+                attr_ttl: base_ttl,
             });
+        }
+        if let Some(deadline) = fenced_deadline {
+            let ttl = deadline.saturating_duration_since(std::time::Instant::now());
+            for entry in &mut all {
+                if entry.inode != STATS_INODE {
+                    entry.entry_ttl = ttl;
+                    entry.attr_ttl = ttl;
+                }
+            }
+            self.stats().record_fuse_entry_valid(ttl);
+            self.stats().record_fuse_attr_valid(ttl);
         }
 
         let guards = (entries.guard, reply_guard);
@@ -2829,15 +2858,23 @@ where
             }
             .map_err(Into::<Errno>::into)?;
         }
-        let fh = self
-            .open_fresh_ino(ino as i64, read, write, append)
+        let (fh, shared_keep_cache) = self
+            .open_fresh_ino_with_cache_hint(ino as i64, read, write, append)
             .await
             .map_err(Into::<Errno>::into)?;
 
         // ReplyOpen.flags carries FUSE FOPEN_* bits, not the caller's O_* flags.
+        let mut reply_flags = self.open_reply_flags(read, write);
+        if self.meta_layer().shared_multi_mount() {
+            if shared_keep_cache && (reply_flags & FOPEN_DIRECT_IO == 0) {
+                reply_flags |= FOPEN_KEEP_CACHE;
+            } else {
+                reply_flags &= !FOPEN_KEEP_CACHE;
+            }
+        }
         Ok(ReplyOpen {
             fh,
-            flags: self.open_reply_flags(read, write),
+            flags: reply_flags,
         })
     }
 
@@ -4246,26 +4283,30 @@ fn posix_acl_errno(error: MetaError) -> Errno {
 
 impl From<MetaError> for Errno {
     fn from(val: MetaError) -> Self {
-        let code = match val {
+        let code = match &val {
             MetaError::NotFound(_) | MetaError::EntryNotFound { .. } => libc::ENOENT,
             MetaError::ParentNotFound(_) => libc::ENOENT,
             MetaError::NotDirectory(_) => libc::ENOTDIR,
             MetaError::DirectoryNotEmpty(_) => libc::ENOTEMPTY,
             MetaError::AlreadyExists { .. } => libc::EEXIST,
             MetaError::LockConflict { .. } => libc::EAGAIN,
+            MetaError::Io(error) => error.raw_os_error().unwrap_or(libc::EIO),
             MetaError::NotSupported(_) | MetaError::NotImplemented => libc::ENOSYS,
             MetaError::InvalidPath(_) => libc::EINVAL,
             MetaError::InvalidFilename => libc::EINVAL,
             MetaError::FilenameTooLong => libc::ENAMETOOLONG,
             _ => libc::EIO,
         };
+        if code == libc::EIO {
+            tracing::warn!(error = ?val, "filesystem metadata request failed");
+        }
         Errno::from(code)
     }
 }
 
 impl From<VfsError> for Errno {
     fn from(val: VfsError) -> Self {
-        let code = match val {
+        let code = match &val {
             VfsError::NotFound { .. } => libc::ENOENT,
             VfsError::AlreadyExists { .. } => libc::EEXIST,
             VfsError::NotADirectory { .. } => libc::ENOTDIR,
@@ -4307,6 +4348,9 @@ impl From<VfsError> for Errno {
             VfsError::StaleNetworkFileHandle => libc::ESTALE,
             _ => libc::EIO,
         };
+        if code == libc::EIO {
+            tracing::warn!(error = ?val, "filesystem data request failed");
+        }
         code.into()
     }
 }
@@ -5189,6 +5233,8 @@ mod fuse_init_tests {
                 consistency: SnapshotSourceConsistency::BestEffortDetected,
                 hardlink_policy: SnapshotSourceHardlinkPolicy::VisibleLinks,
                 file_limits: SnapshotSourceFileLimits::default(),
+                pack_prefixes: Vec::new(),
+                pack_exclude_prefixes: Vec::new(),
             },
         )
         .await
@@ -5966,6 +6012,8 @@ mod fuse_init_tests {
                 consistency: SnapshotSourceConsistency::BestEffortDetected,
                 hardlink_policy: SnapshotSourceHardlinkPolicy::VisibleLinks,
                 file_limits: SnapshotSourceFileLimits::default(),
+                pack_prefixes: Vec::new(),
+                pack_exclude_prefixes: Vec::new(),
             },
         )
         .await
@@ -7932,3 +7980,6 @@ mod fuse_init_tests {
         }
     }
 }
+#[cfg(test)]
+#[path = "packed_read_retry_tests.rs"]
+mod packed_read_retry_tests;

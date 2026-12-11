@@ -341,7 +341,11 @@ async fn collect<B: ObjectBackend + Clone + 'static, const MEMO: bool>(
         // each retain a max_pending_frames-sized buffer outside Roots.
         let mut jobs = Vec::new();
         jobs.push(first);
-        tokio::time::sleep(limits.collection_delay).await;
+        if limits.collection_delay.is_zero() {
+            tokio::task::yield_now().await;
+        } else {
+            tokio::time::sleep(limits.collection_delay).await;
+        }
         while jobs.len() < limits.max_pending_frames {
             match receiver.try_recv() {
                 Ok(job) => jobs.push(job),

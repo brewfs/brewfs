@@ -47,11 +47,21 @@ impl ReadPageCache {
     /// `capacity_pages` is the maximum number of cached pages (e.g. 4096 →
     /// 256 MiB with 64 KiB pages).  `page_size` is typically 64 KiB.
     pub fn new(capacity_pages: usize, page_size: usize) -> Self {
-        let cache = Cache::builder()
-            .max_capacity(capacity_pages as u64)
-            .time_to_live(Duration::from_secs(120))
-            .time_to_idle(Duration::from_secs(30))
-            .build();
+        let cache = if capacity_pages == DEFAULT_PAGE_CAPACITY {
+            const DEFAULT_BYTE_BUDGET: u64 = 256 * 1024 * 1024;
+            Cache::builder()
+                .weigher(|_, value: &Bytes| value.len().max(1).min(u32::MAX as usize) as u32)
+                .max_capacity(DEFAULT_BYTE_BUDGET)
+                .time_to_live(Duration::from_secs(3600))
+                .time_to_idle(Duration::from_secs(1800))
+                .build()
+        } else {
+            Cache::builder()
+                .max_capacity(capacity_pages as u64)
+                .time_to_live(Duration::from_secs(3600))
+                .time_to_idle(Duration::from_secs(1800))
+                .build()
+        };
         Self { cache, page_size }
     }
 

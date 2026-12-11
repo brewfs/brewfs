@@ -101,6 +101,46 @@ async fn fixture_with_lease(
     ),
     lease: Option<Arc<crate::workspace::lifecycle::LeaseValidity>>,
 ) -> Fixture {
+    fixture_with_options(wrong_vfs_upper, input, lease, false).await
+}
+
+async fn fixture_with_options(
+    wrong_vfs_upper: bool,
+    input: (
+        tempfile::TempDir,
+        ObjectClient<LocalFsBackend>,
+        AuthenticatedSnapshot,
+        crate::workspace::publish::binding::VerifiedPackedLower,
+        Vec<u8>,
+    ),
+    lease: Option<Arc<crate::workspace::lifecycle::LeaseValidity>>,
+    untouched_fast_path: bool,
+) -> Fixture {
+    fixture_with_untouched_config(
+        wrong_vfs_upper,
+        input,
+        lease,
+        untouched_fast_path,
+        true,
+        Vec::new(),
+    )
+    .await
+}
+
+async fn fixture_with_untouched_config(
+    wrong_vfs_upper: bool,
+    input: (
+        tempfile::TempDir,
+        ObjectClient<LocalFsBackend>,
+        AuthenticatedSnapshot,
+        crate::workspace::publish::binding::VerifiedPackedLower,
+        Vec<u8>,
+    ),
+    lease: Option<Arc<crate::workspace::lifecycle::LeaseValidity>>,
+    untouched_fast_path: bool,
+    packed_untouched_tracker: bool,
+    packed_untouched_paths: Vec<String>,
+) -> Fixture {
     let (directory, client, snapshot, lower_proof, payload) = input;
     let backend = PinMemoryBackend::default();
     backend.now.store(1_000_000_000, Ordering::SeqCst);
@@ -168,7 +208,10 @@ async fn fixture_with_lease(
     if let Some(lease) = lease {
         meta_layer = meta_layer
             .with_upper_row_cache(std::time::Duration::from_secs(60))
-            .with_lease_bound_row_cache(lease);
+            .with_lease_bound_row_cache(lease)
+            .with_untouched_upper_fast_path(untouched_fast_path)
+            .with_packed_untouched_tracker(packed_untouched_tracker)
+            .with_packed_untouched_paths(packed_untouched_paths);
     }
     let meta = Arc::new(meta_layer);
     meta.initialize().await.unwrap();

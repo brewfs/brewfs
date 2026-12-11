@@ -659,7 +659,10 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
 /// this request, within the remaining point-key budget after authority keys.
 /// Keep deletion windows whole: a partial window would be read again by the
 /// independent derived path. Both paths retain every fence in the final CAS.
-fn derived_prefetch_keys(request: &VersionedMutation, key_budget: usize) -> Vec<Vec<u8>> {
+pub(super) fn derived_prefetch_keys(
+    request: &VersionedMutation,
+    key_budget: usize,
+) -> Vec<Vec<u8>> {
     const MAX_PREFETCHED_SLICES: usize = 32;
     let mut keys = Vec::new();
     if !request.dentries.is_empty() && keys.len() < key_budget {

@@ -22,6 +22,24 @@ pub struct KvEntry {
     pub value: Vec<u8>,
 }
 
+pub struct NativeLookupKeys {
+    pub dentries: [Vec<u8>; 2],
+    pub layers: [Vec<u8>; 2],
+    pub inode_prefixes: [Vec<u8>; 2],
+    pub xattr_prefixes: [Vec<u8>; 2],
+    pub acl_suffixes: [Vec<u8>; 3],
+    pub name_len: usize,
+}
+
+pub struct NativeLookupValues {
+    pub dentries: Vec<Option<Vec<u8>>>,
+    pub target: Option<(i64, Vec<Option<Vec<u8>>>)>,
+}
+
+/// Each entry contains the generation value and complete extent prefix for
+/// one layer, both read in the same atomic operation across all layers.
+pub type SmallExtentSnapshot = Vec<(Option<Vec<u8>>, Vec<KvEntry>)>;
+
 /// Limits for a read admitted by the caller before awaiting the backend.
 /// `max_response_bytes` is the hard per-response protocol bound; decoded
 /// key/value/total limits are semantic limits, and may be checked after a
@@ -341,6 +359,15 @@ pub(crate) mod scan_page_contract {
 
 #[async_trait]
 pub trait WorkspaceKvBackend: Send + Sync + 'static {
+    /// Return None when this read needs the ordinary generation-fenced scan.
+    async fn small_extent_snapshot(
+        &self,
+        _generations: &[Vec<u8>],
+        _prefixes: &[Vec<u8>],
+    ) -> Result<Option<SmallExtentSnapshot>, WorkspaceError> {
+        Ok(None)
+    }
+
     /// Drain locally acknowledged application metadata to the remote catalog.
     async fn flush_metadata(&self) -> Result<(), WorkspaceError> {
         Ok(())
@@ -365,6 +392,21 @@ pub trait WorkspaceKvBackend: Send + Sync + 'static {
         Err(WorkspaceError::UnsupportedCapability(
             "independent authenticated operator credentials",
         ))
+    }
+
+    fn single_request_permission_snapshot(&self) -> bool {
+        false
+    }
+
+    async fn native_lookup_values(
+        &self,
+        _keys: &NativeLookupKeys,
+    ) -> Result<Option<NativeLookupValues>, WorkspaceError> {
+        Ok(None)
+    }
+
+    fn supports_timed_point_prefetch(&self) -> bool {
+        false
     }
 
     fn supports_consistent_reads(&self) -> bool {
@@ -452,6 +494,16 @@ pub trait WorkspaceKvBackend: Send + Sync + 'static {
         Err(WorkspaceError::UnsupportedCapability(
             "bounded consistent timed KV values",
         ))
+    }
+
+    /// Return a single bounded read version and clock, or None when this
+    /// optional batch is unsupported or exceeds the response budget.
+    async fn try_get_many_with_time_bounded(
+        &self,
+        _keys: &[Vec<u8>],
+        _limits: KvReadLimits,
+    ) -> Result<Option<(Vec<Option<Vec<u8>>>, i64)>, WorkspaceError> {
+        Ok(None)
     }
 
     /// Complete native publication proof, including original guards and exact

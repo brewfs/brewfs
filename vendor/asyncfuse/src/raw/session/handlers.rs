@@ -148,6 +148,8 @@ mod budget_reply_tests {
             readonly_reply_tracker: None,
             request_observer: None,
             open_controller: crate::raw::session::owned_open_queue::ControllerHandle::empty(),
+            #[cfg(target_os = "linux")]
+            direct_write_fd: None,
         });
         (ctx, receiver)
     }
@@ -442,6 +444,8 @@ mod umask_tests {
             readonly_reply_tracker: None,
             request_observer: None,
             open_controller: crate::raw::session::owned_open_queue::ControllerHandle::empty(),
+            #[cfg(target_os = "linux")]
+            direct_write_fd: None,
         };
         let item = |opcode, unique, data| WorkItem {
             opcode,

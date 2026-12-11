@@ -567,6 +567,8 @@ async fn real_imported_graph_receipt_binds_typed_members_revision_and_recovery()
                 consistency: SnapshotSourceConsistency::BestEffortDetected,
                 hardlink_policy: SnapshotSourceHardlinkPolicy::VisibleLinks,
                 file_limits: SnapshotSourceFileLimits::default(),
+                pack_prefixes: Vec::new(),
+                pack_exclude_prefixes: Vec::new(),
             },
         )
         .await

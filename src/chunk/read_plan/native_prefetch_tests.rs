@@ -68,6 +68,7 @@ fn layout() -> ChunkLayout {
 async fn warm_resolved_skips_holes_and_maps_slice_offsets_to_block_ranges() {
     let store = RecordingStore::default();
     let plan = ResolvedReadPlan {
+        parent_cache: None,
         segments: vec![
             ReadPlanSegment::Zero {
                 logical_offset: 10,
@@ -120,6 +121,7 @@ async fn warm_resolved_rejects_invalid_ranges_before_store_io() {
             0,
             16,
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![
                     ReadPlanSegment::Data {
                         logical_offset: 0,
@@ -138,6 +140,7 @@ async fn warm_resolved_rejects_invalid_ranges_before_store_io() {
             0,
             8,
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![ReadPlanSegment::Data {
                     logical_offset: 7,
                     length: 2,
@@ -151,6 +154,7 @@ async fn warm_resolved_rejects_invalid_ranges_before_store_io() {
             0,
             u64::MAX,
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![ReadPlanSegment::Data {
                     logical_offset: u64::MAX - 1,
                     length: 2,
@@ -163,6 +167,7 @@ async fn warm_resolved_rejects_invalid_ranges_before_store_io() {
             0,
             8,
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![ReadPlanSegment::Data {
                     logical_offset: 0,
                     length: 8,
@@ -175,6 +180,7 @@ async fn warm_resolved_rejects_invalid_ranges_before_store_io() {
             0,
             1,
             ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![ReadPlanSegment::Data {
                     logical_offset: 0,
                     length: 1,
@@ -201,6 +207,7 @@ async fn warm_resolved_propagates_backend_errors() {
     let store = RecordingStore::default();
     store.fail_warm.store(true, Ordering::SeqCst);
     let plan = ResolvedReadPlan {
+        parent_cache: None,
         segments: vec![ReadPlanSegment::Data {
             logical_offset: 0,
             length: 1,
@@ -217,4 +224,73 @@ async fn warm_resolved_propagates_backend_errors() {
     assert!(error.to_string().contains("warm range failed"));
     assert_eq!(store.warm_calls().len(), 1);
     assert_eq!(store.read_calls.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn warm_unified_uses_warm_source_and_skips_holes_and_inline() {
+    use super::{
+        LogicalSegment, ReadGeneration, ReadSource, UnifiedReadPlan, UnifiedReadSourceFetcher,
+        warm_unified,
+    };
+    use std::sync::Arc;
+
+    #[derive(Default)]
+    struct WarmRecordingFetcher {
+        warm_calls: Mutex<Vec<usize>>,
+        read_calls: AtomicUsize,
+        gen_checks: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl UnifiedReadSourceFetcher for WarmRecordingFetcher {
+        async fn read_source(&self, _source: &ReadSource, _output: &mut [u8]) -> anyhow::Result<()> {
+            self.read_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        async fn warm_source(&self, _source: &ReadSource, len: usize) -> anyhow::Result<()> {
+            self.warm_calls.lock().unwrap().push(len);
+            Ok(())
+        }
+
+        async fn ensure_generation(&self, _generation: ReadGeneration) -> anyhow::Result<()> {
+            self.gen_checks.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    let fetcher = WarmRecordingFetcher::default();
+    let plan = UnifiedReadPlan {
+        generation: ReadGeneration::readonly([7; 32]),
+        logical_size: 40,
+        segments: vec![
+            LogicalSegment {
+                logical_offset: 0,
+                length: 8,
+                source: ReadSource::Hole,
+            },
+            LogicalSegment {
+                logical_offset: 8,
+                length: 16,
+                source: ReadSource::UpperBlock {
+                    key: (11, 0),
+                    block_offset: 0,
+                },
+            },
+            LogicalSegment {
+                logical_offset: 24,
+                length: 8,
+                source: ReadSource::PackedInline {
+                    data: Arc::from(vec![1u8; 8]),
+                    raw_offset: 0,
+                },
+            },
+        ],
+    };
+
+    warm_unified(&fetcher, 0, 32, &plan).await.unwrap();
+
+    assert_eq!(*fetcher.warm_calls.lock().unwrap(), vec![16]);
+    assert_eq!(fetcher.read_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(fetcher.gen_checks.load(Ordering::SeqCst), 2);
 }

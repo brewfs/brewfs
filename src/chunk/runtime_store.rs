@@ -52,8 +52,16 @@ impl<S: BlockStore + Send + Sync> BlockStore for RuntimeBlockStore<S> {
         self.inner.read_cached_range(key, offset, len).await
     }
 
+    async fn try_read_cached_range(&self, key: BlockKey, offset: u64, buf: &mut [u8]) -> bool {
+        self.inner.try_read_cached_range(key, offset, buf).await
+    }
+
     async fn warm_range(&self, key: BlockKey, offset: u64, len: usize) -> anyhow::Result<()> {
         self.inner.warm_range(key, offset, len).await
+    }
+
+    async fn warm_connection(&self) {
+        self.inner.warm_connection().await;
     }
 
     async fn delete_range(&self, _key: BlockKey, _block_count: u64) -> anyhow::Result<()> {

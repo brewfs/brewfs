@@ -167,6 +167,21 @@ pub struct SnapshotIndexPage {
 struct SnapshotDecodedIndexPage {
     page: SnapshotIndexPage,
     total_weight: u64,
+    /// Cumulative validated subtree weights (`prefix_weights[i]` = sum of
+    /// `records[0..=i]` weights). Populated once during `decode_validated` so
+    /// `rank_lower_bound` and `weighted_cursor` never re-decode leaf records.
+    prefix_weights: Vec<u64>,
+}
+
+impl SnapshotDecodedIndexPage {
+    fn weight(&self) -> u32 {
+        let base = usize::try_from(self.page.weight()).unwrap_or(usize::MAX);
+        let extra = self
+            .prefix_weights
+            .capacity()
+            .saturating_mul(std::mem::size_of::<u64>());
+        base.saturating_add(extra).min(u32::MAX as usize) as u32
+    }
 }
 
 impl std::ops::Deref for SnapshotDecodedIndexPage {
@@ -325,11 +340,19 @@ impl SnapshotIndexPage {
             height,
             records,
         };
-        let total_weight = page.validate()?;
-        Ok(SnapshotDecodedIndexPage { page, total_weight })
+        let (total_weight, prefix_weights) = page.validate_with_prefix_weights()?;
+        Ok(SnapshotDecodedIndexPage {
+            page,
+            total_weight,
+            prefix_weights,
+        })
     }
 
     fn validate(&self) -> PackedResult<u64> {
+        self.validate_with_prefix_weights().map(|(total, _)| total)
+    }
+
+    fn validate_with_prefix_weights(&self) -> PackedResult<(u64, Vec<u64>)> {
         if !index_kind(self.kind)
             || self.height > MAX_HEIGHT
             || self.records.len() > MAX_RECORDS
@@ -388,7 +411,17 @@ impl SnapshotIndexPage {
             }
             previous = Some(&record.last_key);
         }
-        self.total_weight()
+        let mut prefix_weights = Vec::with_capacity(self.records.len());
+        let mut total = 0u64;
+        for record in &self.records {
+            total = total
+                .checked_add(record.subtree_weight(self.kind)?)
+                .ok_or_else(|| {
+                    PackedWireError::LimitExceeded("IP06 subtree weight overflows u64".into())
+                })?;
+            prefix_weights.push(total);
+        }
+        Ok((total, prefix_weights))
     }
 
     pub fn total_weight(&self) -> PackedResult<u64> {
@@ -513,6 +546,7 @@ pub struct SnapshotIndexReader<B: ObjectBackend + Clone> {
     pages: Cache<([u8; 32], SnapshotObjectKind, u64), Arc<SnapshotRetainedIndexPage>>,
     cache_ownership: Arc<SnapshotIndexCacheOwnership>,
     configured_bytes: u64,
+    profile: super::super::AccessProfile,
     budget: Arc<SnapshotMountBudget>,
     demand_pipeline: tokio::sync::Mutex<SnapshotReaderRuntime<B>>,
     group_metadata:
@@ -671,12 +705,13 @@ impl<B: ObjectBackend + Clone + 'static> SnapshotIndexReader<B> {
         budget: Arc<SnapshotMountBudget>,
         profile: super::super::AccessProfile,
     ) -> Self {
-        // Sequential groups carry the small-file data itself. Retain complete
-        // packs in the existing cache, still bounded by the mount's ledger.
+        // Retain GroupMeta across both SequentialSmallFile (inline payload) and
+        // RandomSmallFile (100k+ file lookup/extent directories) within the
+        // mount's declared Metadata ledger.
         let group_bytes = if profile == super::super::AccessProfile::SequentialSmallFile {
             (cache_bytes / 4).min(64 << 20)
         } else {
-            (cache_bytes / 16).min(8 << 20)
+            cache_bytes.min(128 << 20)
         };
         Self {
             client,
@@ -689,19 +724,20 @@ impl<B: ObjectBackend + Clone + 'static> SnapshotIndexReader<B> {
                 .build(),
             cache_ownership: Arc::new(SnapshotIndexCacheOwnership::new(cache_bytes)),
             configured_bytes: cache_bytes,
+            profile,
             group_metadata: super::read_cache::RetainedMetadata::new(
-                group_bytes.min(budget.capacity(SnapshotBudgetPool::Metadata) / 4),
+                group_bytes.min(budget.capacity(SnapshotBudgetPool::Metadata) / 2),
                 budget.clone(),
             ),
             group_directories: super::read_cache::RetainedMetadata::new(
-                (cache_bytes / 64)
-                    .min(4 << 20)
-                    .min(budget.capacity(SnapshotBudgetPool::Metadata) / 16),
+                (cache_bytes / 8)
+                    .min(16 << 20)
+                    .min(budget.capacity(SnapshotBudgetPool::Metadata) / 8),
                 budget.clone(),
             ),
             frame_directories: super::read_cache::RetainedMetadata::new(
-                (cache_bytes / 32)
-                    .min(4 << 20)
+                (cache_bytes / 8)
+                    .min(16 << 20)
                     .min(budget.capacity(SnapshotBudgetPool::Metadata) / 8),
                 budget.clone(),
             ),
@@ -869,17 +905,21 @@ impl<B: ObjectBackend + Clone + 'static> SnapshotIndexReader<B> {
         if let Some(coordinator) = &runtime.coordinator {
             return Ok(coordinator.clone());
         }
+        let mut limits = super::pipeline::SnapshotPipelineLimits::default();
+        if self.profile == super::super::AccessProfile::RandomSmallFile {
+            limits.collection_delay = std::time::Duration::ZERO;
+        }
         let coordinator = if self.payload_retention.is_some() {
             super::pipeline::SnapshotDemandCoordinator::new_authenticated(
                 self.client.clone(),
                 self.budget.clone(),
-                super::pipeline::SnapshotPipelineLimits::default(),
+                limits,
             )?
         } else {
             super::pipeline::SnapshotDemandCoordinator::new(
                 self.client.clone(),
                 self.budget.clone(),
-                super::pipeline::SnapshotPipelineLimits::default(),
+                limits,
             )?
         };
         runtime.coordinator = Some(coordinator.clone());
@@ -1205,9 +1245,9 @@ impl<B: ObjectBackend + Clone + 'static> SnapshotIndexReader<B> {
                     record.last_key.as_slice() < key
                 }
             });
-            for record in &page.records[..selected] {
+            if selected > 0 {
                 rank = rank
-                    .checked_add(record.subtree_weight(page.kind)?)
+                    .checked_add(page.prefix_weights[selected - 1])
                     .ok_or_else(|| {
                         PackedWireError::LimitExceeded("IP06 prefix rank overflows u64".into())
                     })?;
@@ -1325,20 +1365,19 @@ impl<B: ObjectBackend + Clone + 'static> SnapshotIndexReader<B> {
         let mut page = root_page;
         let mut stack = Vec::with_capacity(MAX_HEIGHT as usize + 1);
         loop {
-            let mut selected = None;
-            for (index, record) in page.records.iter().enumerate() {
-                let weight = record.subtree_weight(page.kind)?;
-                if remaining < weight {
-                    selected = Some(index);
-                    break;
-                }
-                remaining = remaining.checked_sub(weight).ok_or_else(|| {
-                    PackedWireError::Invalid("IP06 select weight underflows".into())
-                })?;
+            let index = page.prefix_weights.partition_point(|&cum| cum <= remaining);
+            if index >= page.records.len() {
+                return Err(PackedWireError::Invalid(
+                    "IP06 ordinal exceeds authenticated page weight".into(),
+                ));
             }
-            let index = selected.ok_or_else(|| {
-                PackedWireError::Invalid("IP06 ordinal exceeds authenticated page weight".into())
-            })?;
+            if index > 0 {
+                remaining = remaining
+                    .checked_sub(page.prefix_weights[index - 1])
+                    .ok_or_else(|| {
+                        PackedWireError::Invalid("IP06 select weight underflows".into())
+                    })?;
+            }
             if page.height == 0 {
                 stack.push((page, index));
                 break;

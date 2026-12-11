@@ -189,7 +189,9 @@ where
         let reader = Arc::new(FileReader::new(
             self.config.clone(),
             ino,
+            fh,
             self.backend.clone(),
+            self.prefetcher.clone(),
             self.memory_budget.clone(),
         ));
 
@@ -416,7 +418,8 @@ impl Session {
 
         if ahead == 0
             && block_size <= max_ahead
-            && (offset == 0 || (self.total > len && self.total >= block_size))
+            && (offset == 0
+                || (self.total > len && (self.total >= block_size || len >= MIN_STREAM_READ_BYTES)))
         {
             // Match JuiceFS' conservative initial readahead: start with one
             // block, then grow if the stream proves sequential.
@@ -579,9 +582,11 @@ impl SliceState {
 pub(crate) struct FileReader<B, M> {
     config: Arc<ReadConfig>,
     inode: Arc<Inode>,
+    fh: u64,
     slices: Mutex<VecDeque<Arc<ParkingMutex<SliceState>>>>,
     sessions: ParkingMutex<[Session; READ_SESSIONS]>,
     backend: Arc<Backend<B, M>>,
+    prefetcher: Option<Arc<dyn Prefetcher>>,
     memory_budget: Option<MemoryBudget>,
     /// Per-chunk slice metadata cache — avoids repeated meta.get_slices()
     /// (Redis / InodeCache) queries for sequential reads within the same
@@ -600,19 +605,69 @@ where
     pub(crate) fn new(
         config: Arc<ReadConfig>,
         inode: Arc<Inode>,
+        fh: u64,
         backend: Arc<Backend<B, M>>,
+        prefetcher: Option<Arc<dyn Prefetcher>>,
         memory_budget: Option<MemoryBudget>,
     ) -> Self {
         Self {
             config,
             inode,
+            fh,
             slices: Mutex::new(VecDeque::new()),
             sessions: ParkingMutex::new([Session::default(); READ_SESSIONS]),
             backend,
+            prefetcher,
             memory_budget,
             chunk_slices: DashMap::new(),
             read_count: AtomicU64::new(0),
         }
+    }
+
+    /// Trigger asynchronous prefetch immediately after `check_session` confirms
+    /// a sequential stream so the next block downloads in parallel with the
+    /// current foreground read instead of waiting until after it returns.
+    fn maybe_submit_prefetch(&self, offset: u64, read_len: u64) {
+        let Some(prefetcher) = &self.prefetcher else {
+            return;
+        };
+        let block_size = self.config.layout.block_size as u64;
+        if read_len < block_size && read_len < MIN_STREAM_READ_BYTES {
+            return;
+        }
+        if self
+            .memory_budget
+            .as_ref()
+            .is_some_and(|budget| budget.pressure_level() >= PressureLevel::Critical)
+        {
+            return;
+        }
+        let Some((ahead_start, ahead_len)) = self.prefetch_range_after_read(offset, read_len)
+        else {
+            return;
+        };
+
+        let p = prefetcher.clone();
+        let ino = self.inode.ino();
+        let fh = self.fh;
+        let end = ahead_start.saturating_add(ahead_len);
+        tokio::spawn(async move {
+            let mut cursor = ahead_start;
+            while cursor < end {
+                let next_boundary = ((cursor / block_size) + 1).saturating_mul(block_size);
+                let chunk_end = next_boundary.min(end);
+                let len = chunk_end - cursor;
+                p.submit(PrefetchTask {
+                    ino,
+                    start: cursor,
+                    len,
+                    priority: PrefetchPriority::Sequential,
+                    owner_fh: fh,
+                })
+                .await;
+                cursor = chunk_end;
+            }
+        });
     }
 
     pub(crate) async fn read(&self, offset: u64, len: usize) -> anyhow::Result<Vec<u8>> {
@@ -620,14 +675,61 @@ where
     }
 
     pub(crate) async fn read_reply(&self, offset: u64, len: usize) -> anyhow::Result<ReadReply> {
-        // Prepared workspace reads retain their request fences and output ownership.
-        #[cfg(feature = "workspace")]
-        if self.backend.workspace_read_plan().is_some() {
-            return self.read(offset, len).await.map(ReadReply::Owned);
-        }
         let actual_len = (len as u64).min(self.inode.file_size().saturating_sub(offset));
         let layout = self.config.layout;
         let chunk_offset = offset % layout.chunk_size;
+
+        // Prepared workspace reads retain their request fences and output ownership.
+        // Native-overlay workspace reads without a packed lower can safely return
+        // zero-copy `ReadReply::Cached` for a single committed Data segment hitting
+        // one block in the block store cache; sparse/hole or multi-segment plans
+        // fall through to `self.read`.
+        #[cfg(feature = "workspace")]
+        if let Some(provider) = self.backend.workspace_read_plan() {
+            if provider.supports_prepared_unified_read() {
+                return self.read(offset, len).await.map(ReadReply::Owned);
+            }
+            if actual_len > 0 && actual_len <= layout.chunk_size - chunk_offset {
+                let chunk_index = offset / layout.chunk_size;
+                if let Ok(plan) = provider
+                    .read_plan(self.inode.ino(), chunk_index, chunk_offset, actual_len)
+                    .await
+                    && plan.segments.len() == 1
+                    && let crate::chunk::read_plan::ReadPlanSegment::Data {
+                        logical_offset,
+                        length,
+                        slice_id,
+                        slice_offset,
+                    } = plan.segments[0]
+                    && logical_offset == chunk_offset
+                    && length == actual_len
+                {
+                    let block_size = u64::from(layout.block_size);
+                    let block_offset = slice_offset % block_size;
+                    if actual_len <= block_size - block_offset {
+                        self.back_pressure().await?;
+                        if let Some(data) = self
+                            .backend
+                            .store()
+                            .read_cached_range(
+                                (slice_id, (slice_offset / block_size).as_u32()),
+                                block_offset,
+                                actual_len as usize,
+                            )
+                            .await
+                        {
+                            if actual_len >= MIN_STREAM_READ_BYTES || actual_len >= block_size {
+                                let _ahead = self.check_session(offset, actual_len as usize);
+                                self.maybe_submit_prefetch(offset, actual_len);
+                            }
+                            return Ok(ReadReply::Cached(data));
+                        }
+                    }
+                }
+            }
+            return self.read(offset, len).await.map(ReadReply::Owned);
+        }
+
         if actual_len > 0 && actual_len <= layout.chunk_size - chunk_offset {
             let chunk_id = chunk_id_for(self.inode.ino(), offset / layout.chunk_size)?;
             let slices = match self.chunk_slices.get(&chunk_id) {
@@ -662,6 +764,7 @@ where
                     {
                         if actual_len >= MIN_STREAM_READ_BYTES || actual_len >= block_size {
                             let _ahead = self.check_session(offset, actual_len as usize);
+                            self.maybe_submit_prefetch(offset, actual_len);
                         }
                         return Ok(ReadReply::Cached(data));
                     }
@@ -1103,44 +1206,57 @@ where
 
         if track_read_slices || actual_len as u64 >= MIN_STREAM_READ_BYTES {
             let _ahead = self.check_session(offset, actual_len);
+            self.maybe_submit_prefetch(offset, actual_len as u64);
         }
 
-        let result = async {
-            let mut reads = FuturesUnordered::new();
-            let mut cursor = 0;
-            for span in spans {
-                let span_len = span.len.as_usize();
-                let mut out = ReadSpanBuf {
-                    ptr: data[cursor..cursor + span_len].as_mut_ptr(),
-                    len: span_len,
-                };
-                cursor += span_len;
-
+        let result = if spans.len() == 1 {
+            let span = &spans[0];
+            self.read_chunk_span_into_observed(
+                span.index,
+                span.offset,
+                data,
                 #[cfg(feature = "workspace")]
-                let delivery = delivery.clone();
-                reads.push(async move {
-                    // SAFETY: every ReadSpanBuf points at a disjoint range of
-                    // `data`, and futures are awaited or dropped before it is used.
-                    let out = unsafe { out.as_mut_slice() };
-                    self.read_chunk_span_into_observed(
-                        span.index,
-                        span.offset,
-                        out,
-                        #[cfg(feature = "workspace")]
-                        delivery,
-                    )
-                    .await
-                });
-            }
+                delivery,
+            )
+            .await
+        } else {
+            async {
+                let mut reads = FuturesUnordered::new();
+                let mut cursor = 0;
+                for span in spans {
+                    let span_len = span.len.as_usize();
+                    let mut out = ReadSpanBuf {
+                        ptr: data[cursor..cursor + span_len].as_mut_ptr(),
+                        len: span_len,
+                    };
+                    cursor += span_len;
 
-            while let Some(res) = reads.next().await {
-                res?;
-            }
+                    #[cfg(feature = "workspace")]
+                    let delivery = delivery.clone();
+                    reads.push(async move {
+                        // SAFETY: every ReadSpanBuf points at a disjoint range of
+                        // `data`, and futures are awaited or dropped before it is used.
+                        let out = unsafe { out.as_mut_slice() };
+                        self.read_chunk_span_into_observed(
+                            span.index,
+                            span.offset,
+                            out,
+                            #[cfg(feature = "workspace")]
+                            delivery,
+                        )
+                        .await
+                    });
+                }
 
-            Ok::<_, anyhow::Error>(())
-        }
-        .instrument(tracing::trace_span!("read_at.read_spans"))
-        .await;
+                while let Some(res) = reads.next().await {
+                    res?;
+                }
+
+                Ok::<_, anyhow::Error>(())
+            }
+            .instrument(tracing::trace_span!("read_at.read_spans"))
+            .await
+        };
 
         if should_clean {
             self.cleanup_invalid()
@@ -1450,6 +1566,7 @@ mod tests {
             .layer();
         let provider = Arc::new(StaticWorkspacePlan {
             plan: ResolvedReadPlan {
+                parent_cache: None,
                 segments: vec![
                     ReadPlanSegment::Zero {
                         logical_offset: 0,
@@ -2442,6 +2559,60 @@ mod tests {
         assert_eq!(tasks[1].len, layout.block_size as u64);
         assert_eq!(tasks[2].start, layout.block_size as u64 * 7);
         assert_eq!(tasks[2].len, layout.block_size as u64);
+    }
+
+    #[tokio::test]
+    async fn test_sub_block_sequential_stream_ramps_and_skips_4k_random() {
+        let layout = ChunkLayout {
+            chunk_size: 64 * 1024 * 1024,
+            block_size: 4 * 1024 * 1024,
+        };
+        let block_store = Arc::new(InMemoryBlockStore::new());
+        let meta_handle = create_meta_store_from_url("sqlite::memory:").await.unwrap();
+        let meta = meta_handle.layer();
+        let backend = Arc::new(Backend::new(block_store, meta));
+        let capture = Arc::new(CapturePrefetcher::default());
+        let ino = 79;
+        let fh = 3;
+        let inode = Inode::new(ino, 256 * 1024 * 1024);
+        let reader = DataReader::new(
+            Arc::new(ReadConfig::new(layout).max_ahead(16 * 1024 * 1024)),
+            backend,
+        )
+        .with_prefetcher(capture.clone());
+        let file_reader = reader.open_for_handle(inode, fh);
+
+        // 4 KiB random read must never trigger prefetch.
+        file_reader.maybe_submit_prefetch(8 * 1024 * 1024, 4096);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(capture.tasks().is_empty());
+
+        // Non-zero 1 MiB sequential stream confirms on 2nd contiguous read
+        // and ramps ahead to 8 MiB on 3rd read.
+        let one_mib = 1024 * 1024usize;
+        let base = 16 * 1024 * 1024u64;
+        assert_eq!(file_reader.check_session(base, one_mib), 0);
+        file_reader.maybe_submit_prefetch(base, one_mib as u64);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert!(capture.tasks().is_empty());
+
+        let ahead2 = file_reader.check_session(base + one_mib as u64, one_mib);
+        assert_eq!(ahead2, 4 * 1024 * 1024);
+        file_reader.maybe_submit_prefetch(base + one_mib as u64, one_mib as u64);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let tasks = capture.tasks();
+        assert_eq!(tasks.len(), 1);
+        assert_eq!(tasks[0].start, 20 * 1024 * 1024);
+        assert_eq!(tasks[0].len, 4 * 1024 * 1024);
+
+        let ahead3 = file_reader.check_session(base + (2 * one_mib) as u64, one_mib);
+        assert_eq!(ahead3, 8 * 1024 * 1024);
+        file_reader.maybe_submit_prefetch(base + (2 * one_mib) as u64, one_mib as u64);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let tasks = capture.tasks();
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[1].start, 24 * 1024 * 1024);
+        assert_eq!(tasks[1].len, 4 * 1024 * 1024);
     }
 
     #[derive(Default)]

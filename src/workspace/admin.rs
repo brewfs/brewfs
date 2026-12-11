@@ -10,8 +10,8 @@ use super::catalog::{CreateWorkspace, MarkDeleting, WorkspaceStore};
 use super::error::{ConflictDetail, WorkspaceError};
 use super::ids::WorkspaceId;
 use super::model::{
-    BaseRevision, LayerRecord, LayerState, SnapshotLease, VolumeHeader, WORKSPACE_SCHEMA_VERSION,
-    WorkspaceRecord, WorkspaceState,
+    BaseRevision, LayerRecord, LayerState, SharedMountSessionRecord, SnapshotLease, VolumeHeader,
+    WORKSPACE_SCHEMA_VERSION, WorkspaceRecord, WorkspaceState,
 };
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -20,6 +20,8 @@ pub struct WorkspaceView {
     pub base_revision: BaseRevision,
     pub layer_depth: u32,
     pub leases: Vec<SnapshotLease>,
+    #[serde(default)]
+    pub shared_sessions: Vec<SharedMountSessionRecord>,
 }
 
 pub fn validate_volume_header(
@@ -122,11 +124,13 @@ pub async fn inspect_workspace<W: WorkspaceStore + ?Sized>(
     }
     let base_revision = revision_from_layer(base)?;
     let leases = store.list_leases(id).await?;
+    let shared_sessions = store.list_shared_sessions(id).await?;
     Ok(WorkspaceView {
         record,
         base_revision,
         layer_depth: head.depth,
         leases,
+        shared_sessions,
     })
 }
 

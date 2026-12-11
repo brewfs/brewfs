@@ -91,6 +91,52 @@ use crate::workspace::ids::{LayerId, WorkspaceId};
 use crate::workspace::lifecycle::{
     DEFAULT_HEARTBEAT_INTERVAL, DEFAULT_LEASE_TTL, WorkspaceLifecycle, WorkspaceMountSession,
 };
+
+#[cfg(feature = "workspace")]
+fn resolve_workspace_lease_timing_from(
+    raw_ttl: Option<&str>,
+    raw_hb: Option<&str>,
+) -> anyhow::Result<(Duration, Duration)> {
+    let trimmed_ttl = raw_ttl.map(str::trim).filter(|v| !v.is_empty());
+    let has_ttl = trimmed_ttl.is_some();
+    let ttl = if let Some(raw) = trimmed_ttl {
+        let ms: u64 = raw
+            .parse()
+            .context("BREWFS_LEASE_TTL_MS must be a positive integer in milliseconds")?;
+        anyhow::ensure!(ms > 0, "BREWFS_LEASE_TTL_MS must be greater than 0");
+        Duration::from_millis(ms)
+    } else {
+        DEFAULT_LEASE_TTL
+    };
+    let heartbeat = if let Some(raw) = raw_hb.map(str::trim).filter(|v| !v.is_empty()) {
+        let ms: u64 = raw
+            .parse()
+            .context("BREWFS_HEARTBEAT_INTERVAL_MS must be a positive integer in milliseconds")?;
+        anyhow::ensure!(
+            ms > 0,
+            "BREWFS_HEARTBEAT_INTERVAL_MS must be greater than 0"
+        );
+        Duration::from_millis(ms)
+    } else if has_ttl {
+        Duration::from_millis(((ttl.as_millis() as u64) / 3).max(100))
+    } else {
+        DEFAULT_HEARTBEAT_INTERVAL
+    };
+    anyhow::ensure!(
+        heartbeat < ttl,
+        "BREWFS_HEARTBEAT_INTERVAL_MS ({} ms) must be less than BREWFS_LEASE_TTL_MS ({} ms)",
+        heartbeat.as_millis(),
+        ttl.as_millis()
+    );
+    Ok((ttl, heartbeat))
+}
+
+#[cfg(feature = "workspace")]
+fn resolve_workspace_lease_timing() -> anyhow::Result<(Duration, Duration)> {
+    let raw_ttl = std::env::var("BREWFS_LEASE_TTL_MS").ok();
+    let raw_hb = std::env::var("BREWFS_HEARTBEAT_INTERVAL_MS").ok();
+    resolve_workspace_lease_timing_from(raw_ttl.as_deref(), raw_hb.as_deref())
+}
 #[cfg(feature = "workspace")]
 use crate::workspace::meta_layer::WorkspaceMetaLayer;
 #[cfg(feature = "workspace")]
@@ -1326,13 +1372,19 @@ where
         );
     }
 
+    let (lease_ttl, heartbeat_interval) = resolve_workspace_lease_timing()?;
+    tracing::info!(
+        lease_ttl_ms = lease_ttl.as_millis() as u64,
+        heartbeat_interval_ms = heartbeat_interval.as_millis() as u64,
+        "resolved workspace lease timing"
+    );
     let generation = new_workspace_holder_generation();
     let session = WorkspaceMountSession::acquire(
         workspace_store.clone(),
         workspace_id,
         generation,
-        DEFAULT_LEASE_TTL,
-        DEFAULT_HEARTBEAT_INTERVAL,
+        lease_ttl,
+        heartbeat_interval,
     )
     .await?;
 
@@ -1469,6 +1521,7 @@ where
             && !reuse_writeback_stage,
         persistent_slice_cache_dir: reuse_writeback_stage.then(|| cache.cache_root.join("chunks")),
         create_only_writes,
+        coalesce_cold_header_range: true,
         ..BlockStoreConfig::default()
     };
     if cache.read_memory_bytes == 0 {
@@ -1838,6 +1891,11 @@ where
     let packed_budget = workspace::packed::snapshot::SnapshotMountBudget::from_env()?;
     use workspace::stores::local_metadata::{LocalMetadataBackend, LocalMetadataConfig};
     let metadata_sync = LocalMetadataConfig::from_env(&args.mount_point)?;
+    if args.mount_mode.is_shared() && metadata_sync.is_some() {
+        anyhow::bail!(
+            "--mount-mode shared requires BREWFS_METADATA_SYNC=remote (local-journal and local-buffered are forbidden)"
+        );
+    }
     let metadata_scope = format!(
         "{:?}|{}|{:?}|{}|{:?}",
         args.meta_backend,
@@ -1848,6 +1906,11 @@ where
     );
     match args.meta_backend {
         MetaBackendKind::Sqlx => {
+            if args.mount_mode.is_shared() {
+                anyhow::bail!(
+                    "--mount-mode shared requires a distributed KV metadata backend (redis or tikv)"
+                )
+            }
             if metadata_sync.is_some() {
                 anyhow::bail!("local metadata sync requires a Redis or TiKV Packed workspace")
             }
@@ -1912,6 +1975,149 @@ where
 }
 
 #[cfg(feature = "workspace")]
+fn native_parent_cache_namespace(
+    args: &MountConfig,
+    volume: uuid::Uuid,
+    parent: &workspace::model::BaseRevision,
+    layout: ChunkLayout,
+) -> anyhow::Result<String> {
+    let backend = match args.data_backend {
+        DataBackendKind::LocalFs => serde_json::json!(["local", args.data_dir.canonicalize()?]),
+        DataBackendKind::S3 => {
+            let endpoint = args
+                .s3_endpoint
+                .as_deref()
+                .context("parent read cache requires an explicit S3 endpoint")?;
+            let endpoint = url::Url::parse(endpoint)?;
+            anyhow::ensure!(
+                endpoint.username().is_empty()
+                    && endpoint.password().is_none()
+                    && endpoint.query().is_none()
+                    && endpoint.fragment().is_none(),
+                "parent read cache requires an S3 endpoint without credentials or query parameters"
+            );
+            serde_json::json!(["s3", endpoint.as_str(), args.s3_region, args.s3_bucket])
+        }
+    };
+    Ok(serde_json::to_string(&(
+        volume,
+        &args.workspace_namespace,
+        parent,
+        backend,
+        layout.block_size,
+        layout.chunk_size,
+    ))?)
+}
+
+#[cfg(all(feature = "workspace", target_os = "linux"))]
+async fn warm_executable_text_pages() {
+    use std::os::unix::fs::FileExt;
+
+    const MADV_POPULATE_READ: libc::c_int = 22;
+
+    let _ = tokio::task::spawn_blocking(|| {
+        let Ok(exe_path) = std::fs::read_link("/proc/self/exe") else {
+            return;
+        };
+        let exe_str = exe_path.to_string_lossy();
+        let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+            return;
+        };
+        let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) };
+        let Ok(page_size) = usize::try_from(page_size) else {
+            return;
+        };
+        if page_size == 0 {
+            return;
+        }
+        let mut exe_file = None;
+        let mut fallback_buf = Vec::new();
+        for line in maps.lines() {
+            let mut parts = line.split_whitespace();
+            let Some(range) = parts.next() else {
+                continue;
+            };
+            let Some(perms) = parts.next() else {
+                continue;
+            };
+            if perms != "r-xp" && perms != "r--p" {
+                continue;
+            }
+            let Some(offset_hex) = parts.next() else {
+                continue;
+            };
+            if parts.nth(2).is_none() || !line.trim_end().ends_with(exe_str.as_ref()) {
+                continue;
+            }
+            let Some((start_hex, end_hex)) = range.split_once('-') else {
+                continue;
+            };
+            let (Ok(start), Ok(end), Ok(file_offset)) = (
+                usize::from_str_radix(start_hex, 16),
+                usize::from_str_radix(end_hex, 16),
+                u64::from_str_radix(offset_hex, 16),
+            ) else {
+                continue;
+            };
+            if end <= start {
+                continue;
+            }
+            let len = end - start;
+            let page_count = len.div_ceil(page_size);
+            let mut resident = vec![0u8; page_count];
+            // SAFETY: `start..end` is a live page-aligned read-only/executable
+            // mapping of our own binary from `/proc/self/maps`, and `resident`
+            // has exact length `ceil(len / page_size)`.
+            let mincore_ok = unsafe {
+                libc::mincore(
+                    start as *mut libc::c_void,
+                    len,
+                    resident.as_mut_ptr().cast::<libc::c_uchar>(),
+                ) == 0
+            };
+            if mincore_ok
+                && resident
+                    .iter()
+                    .filter(|&&b| b & 1 != 0)
+                    .count()
+                    .saturating_mul(100)
+                    >= page_count.saturating_mul(98)
+            {
+                continue;
+            }
+            // SAFETY: `MADV_POPULATE_READ` synchronously prefaults read-only
+            // pages into page cache and PTEs without modifying or locking memory.
+            let populated =
+                unsafe { libc::madvise(start as *mut libc::c_void, len, MADV_POPULATE_READ) == 0 };
+            if !populated {
+                let file = match exe_file.as_ref() {
+                    Some(file) => file,
+                    None => match std::fs::File::open(&exe_path) {
+                        Ok(file) => exe_file.insert(file),
+                        Err(_) => continue,
+                    },
+                };
+                if fallback_buf.is_empty() {
+                    fallback_buf.resize(4 * 1024 * 1024, 0);
+                }
+                let mut pos = 0usize;
+                while pos < len {
+                    let chunk = (len - pos).min(fallback_buf.len());
+                    match file.read_at(&mut fallback_buf[..chunk], file_offset + pos as u64) {
+                        Ok(0) | Err(_) => break,
+                        Ok(read) => pos += read,
+                    }
+                }
+            }
+        }
+    })
+    .await;
+}
+
+#[cfg(all(feature = "workspace", not(target_os = "linux")))]
+async fn warm_executable_text_pages() {}
+
+#[cfg(feature = "workspace")]
 async fn mount_workspace_with_catalog<S, W>(
     layout: ChunkLayout,
     store: S,
@@ -1946,16 +2152,23 @@ where
         )
     }
 
+    let (lease_ttl, heartbeat_interval) = resolve_workspace_lease_timing()?;
+    tracing::info!(
+        lease_ttl_ms = lease_ttl.as_millis() as u64,
+        heartbeat_interval_ms = heartbeat_interval.as_millis() as u64,
+        "resolved workspace lease timing"
+    );
     let generation = new_workspace_holder_generation();
     let mut session = Some(
-        WorkspaceMountSession::acquire_for_mount(
+        WorkspaceMountSession::acquire_for_mount_with_mode(
             workspace_store.clone(),
             workspace_id,
             generation,
-            DEFAULT_LEASE_TTL,
-            DEFAULT_HEARTBEAT_INTERVAL,
+            lease_ttl,
+            heartbeat_interval,
             args.workspace_operator_managed,
             packed_budget.clone(),
+            args.mount_mode,
         )
         .await?,
     );
@@ -1973,36 +2186,7 @@ where
     }
     let block_store = Arc::new(store);
     let gc_cancel = tokio_util::sync::CancellationToken::new();
-    let gc_task = if args.workspace_operator_managed {
-        None
-    } else {
-        let cancel = gc_cancel.clone();
-        let gc = WorkspaceGc::new(
-            workspace_store.clone(),
-            Arc::new(workspace::gc::CatalogGcBlocks::new(
-                workspace_store.clone(),
-                block_store.clone(),
-            )),
-            layout,
-            DEFAULT_LEASE_TTL.saturating_mul(2),
-            DEFAULT_LEASE_TTL.saturating_mul(2),
-        );
-        Some(tokio::spawn(async move {
-            let mut interval = tokio::time::interval(DEFAULT_LEASE_TTL);
-            interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-            interval.tick().await;
-            loop {
-                tokio::select! {
-                    _ = cancel.cancelled() => break,
-                    _ = interval.tick() => {
-                        if let Err(error) = gc.run_once().await {
-                            tracing::warn!(?error, "workspace layer/orphan GC cycle failed");
-                        }
-                    }
-                }
-            }
-        }))
-    };
+    let mut gc_task = None;
     let mut packed_metadata = None;
     let mut packed_vfs = None;
     let mut packed_mount_attempted = false;
@@ -2014,7 +2198,8 @@ where
             workspace_store.clone(),
             mount_view.clone(),
             layout.chunk_size,
-        );
+        )
+        .with_mount_mode(args.mount_mode);
         let view = &mount_view;
         let binding = workspace_store
             .load_packed_lower_binding(workspace::catalog::HeadGuard {
@@ -2025,6 +2210,50 @@ where
                 holder_generation: view.holder_generation,
             })
             .await?;
+        if !args.workspace_operator_managed
+            && workspace_record.upper_bucket.is_none()
+            && binding.is_none()
+        {
+            let cancel = gc_cancel.clone();
+            let gc = WorkspaceGc::new(
+                workspace_store.clone(),
+                Arc::new(workspace::gc::CatalogGcBlocks::new(
+                    workspace_store.clone(),
+                    block_store.clone(),
+                )),
+                layout,
+                lease_ttl.saturating_mul(2),
+                lease_ttl.saturating_mul(2),
+            );
+            gc_task = Some(tokio::spawn(async move {
+                let mut interval = tokio::time::interval(lease_ttl);
+                interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                interval.tick().await;
+                loop {
+                    tokio::select! {
+                        _ = cancel.cancelled() => break,
+                        _ = interval.tick() => {
+                            if let Err(error) = gc.run_once().await {
+                                tracing::warn!(?error, "workspace layer/orphan GC cycle failed");
+                            }
+                        }
+                    }
+                }
+            }));
+        }
+        if let Some(socket) = std::env::var_os("BREWFS_PARENT_READ_CACHE_SOCKET") {
+            anyhow::ensure!(
+                binding.is_none() && workspace_record.upper_bucket.is_none(),
+                "parent read cache requires a shared-bucket Native workspace"
+            );
+            let base = workspace_record.fork_base.as_ref()
+                .context("parent read cache requires a forked workspace")?;
+            let namespace = native_parent_cache_namespace(args, header.volume_id, base, layout)?;
+            let cache = workspace::parent_read_cache::ParentReadCache::connect(
+                std::path::Path::new(&socket), namespace,
+            ).await?;
+            meta_layer = meta_layer.with_parent_read_cache(base.layer_id, base.sealed_version, cache);
+        }
         if let Some(binding) = binding {
             if !workspace_store.supports_packed_workspace_mount() {
                 anyhow::bail!("packed workspace binding requires complete catalog permission/ID/lifecycle capabilities");
@@ -2059,83 +2288,171 @@ where
         if let Some(max_weight) = args.meta_read_plan_cache_max_weight {
             meta_layer = meta_layer.with_read_plan_cache_max_weight(max_weight);
         }
-        // This mount holds the exclusive workspace lease, so it is the only
-        // upper writer. The caches are bound to that lease: they serve rows
-        // only while a renewal proves it is held and are cleared once it
-        // lapses or fails. Lease retention is the default; the optional TTL
-        // policy adds insertion-age eviction for controlled comparisons.
-        let row_cache_ttl = std::env::var("BREWFS_WORKSPACE_ROW_CACHE_TTL_MS")
-            .ok()
-            .and_then(|value| value.parse::<u64>().ok())
-            .map(Duration::from_millis)
-            .unwrap_or(LEASE_BOUND_ROW_CACHE_TTL);
-        let lease_validity = session
-            .as_ref()
-            .expect("mount session acquired")
-            .lease_validity();
-        meta_layer = meta_layer
-            .with_upper_row_cache_bytes(row_cache_ttl, match std::env::var("BREWFS_WORKSPACE_ROW_CACHE_BYTES") {
-                Ok(value) => value.parse::<u64>().context("BREWFS_WORKSPACE_ROW_CACHE_BYTES must be an unsigned byte count")?,
-                Err(std::env::VarError::NotPresent) => 64 << 20,
-                Err(error) => return Err(error.into()),
-            })
-            .with_lease_bound_row_cache(lease_validity);
-        let lease_row_retention = match std::env::var("BREWFS_WORKSPACE_ROW_CACHE_POLICY") {
-            Ok(value) if value == "ttl" => false,
-            Ok(value) if value == "lease" => true,
-            Err(std::env::VarError::NotPresent) => true,
-            _ => anyhow::bail!("BREWFS_WORKSPACE_ROW_CACHE_POLICY must be lease or ttl"),
-        };
-        meta_layer = meta_layer.with_lease_row_retention(lease_row_retention);
-        let empty_query_cache = match std::env::var("BREWFS_WORKSPACE_EMPTY_QUERY_CACHE") {
-            Ok(value) if value == "0" => false,
-            Ok(value) if value == "1" => true,
-            Err(std::env::VarError::NotPresent) => true,
-            _ => anyhow::bail!("BREWFS_WORKSPACE_EMPTY_QUERY_CACHE must be 0 or 1"),
-        };
-        meta_layer = meta_layer.with_empty_query_cache(empty_query_cache);
+        if args.mount_mode.is_exclusive() {
+            // This mount holds the exclusive workspace lease, so it is the only
+            // upper writer. The caches are bound to that lease: they serve rows
+            // only while a renewal proves it is held and are cleared once it
+            // lapses or fails. Lease retention is the default; the optional TTL
+            // policy adds insertion-age eviction for controlled comparisons.
+            let row_cache_ttl = std::env::var("BREWFS_WORKSPACE_ROW_CACHE_TTL_MS")
+                .ok()
+                .and_then(|value| value.parse::<u64>().ok())
+                .map(Duration::from_millis)
+                .unwrap_or(LEASE_BOUND_ROW_CACHE_TTL);
+            let lease_validity = session
+                .as_ref()
+                .expect("mount session acquired")
+                .lease_validity();
+            meta_layer = meta_layer
+                .with_upper_row_cache_bytes(
+                    row_cache_ttl,
+                    match std::env::var("BREWFS_WORKSPACE_ROW_CACHE_BYTES") {
+                        Ok(value) => value
+                            .parse::<u64>()
+                            .context("BREWFS_WORKSPACE_ROW_CACHE_BYTES must be an unsigned byte count")?,
+                        Err(std::env::VarError::NotPresent) => 64 << 20,
+                        Err(error) => return Err(error.into()),
+                    },
+                )
+                .with_lease_bound_row_cache(lease_validity);
+            let lease_row_retention = match std::env::var("BREWFS_WORKSPACE_ROW_CACHE_POLICY") {
+                Ok(value) if value == "ttl" => false,
+                Ok(value) if value == "lease" => true,
+                Err(std::env::VarError::NotPresent) => true,
+                _ => anyhow::bail!("BREWFS_WORKSPACE_ROW_CACHE_POLICY must be lease or ttl"),
+            };
+            meta_layer = meta_layer.with_lease_row_retention(lease_row_retention);
+            let empty_query_cache = match std::env::var("BREWFS_WORKSPACE_EMPTY_QUERY_CACHE") {
+                Ok(value) if value == "0" => false,
+                Ok(value) if value == "1" => true,
+                Err(std::env::VarError::NotPresent) => true,
+                _ => anyhow::bail!("BREWFS_WORKSPACE_EMPTY_QUERY_CACHE must be 0 or 1"),
+            };
+            let untouched_upper_fast_path = match args.workspace_untouched_upper_fast_path {
+                Some(value) => value,
+                None => match std::env::var("BREWFS_WORKSPACE_UNTOUCHED_UPPER_FAST_PATH") {
+                    Ok(value) if value == "0" || value.eq_ignore_ascii_case("false") => false,
+                    Ok(value) if value == "1" || value.eq_ignore_ascii_case("true") => true,
+                    Err(std::env::VarError::NotPresent) => true,
+                    _ => anyhow::bail!(
+                        "BREWFS_WORKSPACE_UNTOUCHED_UPPER_FAST_PATH must be 0, 1, false, or true"
+                    ),
+                },
+            };
+            let packed_untouched_tracker = match args.workspace_packed_untouched_tracker {
+                Some(value) => value,
+                None => match std::env::var("BREWFS_WORKSPACE_PACKED_UNTOUCHED_TRACKER") {
+                    Ok(value) if value == "0" || value.eq_ignore_ascii_case("false") => false,
+                    Ok(value) if value == "1" || value.eq_ignore_ascii_case("true") => true,
+                    Err(std::env::VarError::NotPresent) => true,
+                    _ => anyhow::bail!(
+                        "BREWFS_WORKSPACE_PACKED_UNTOUCHED_TRACKER must be 0, 1, false, or true"
+                    ),
+                },
+            };
+            let packed_untouched_paths = match args.workspace_packed_untouched_paths.clone() {
+                Some(paths) => paths,
+                None => match std::env::var("BREWFS_WORKSPACE_PACKED_UNTOUCHED_PATHS") {
+                    Ok(value) => value
+                        .split(',')
+                        .map(str::trim)
+                        .filter(|entry| !entry.is_empty())
+                        .map(ToOwned::to_owned)
+                        .collect(),
+                    Err(std::env::VarError::NotPresent) => Vec::new(),
+                    Err(error) => return Err(error.into()),
+                },
+            };
+            meta_layer = meta_layer
+                .with_empty_query_cache(empty_query_cache)
+                .with_untouched_upper_fast_path(untouched_upper_fast_path)
+                .with_packed_untouched_tracker(packed_untouched_tracker)
+                .with_packed_untouched_paths(packed_untouched_paths);
+        } else {
+            meta_layer = meta_layer
+                .with_empty_query_cache(false)
+                .with_untouched_upper_fast_path(false)
+                .with_packed_untouched_tracker(false);
+        }
         let meta_layer = Arc::new(meta_layer);
         let packed = meta_layer.packed_reader_session().is_some();
+        let packed_exclusive = packed && args.mount_mode.is_exclusive();
         if packed {
             packed_metadata = Some(meta_layer.clone());
+        }
+        if packed_exclusive {
             packed_clean_reference = session.as_ref().and_then(|session| session.packed_mount_reference());
             if packed_clean_reference.is_none() {
                 return Err(anyhow::anyhow!("packed joint mount authority missing"));
             }
         }
-        meta_layer.initialize().await?;
-        let writeback_root = crate::workspace::cache_scope::writeback_root(
+        let (init_res, (), ()) = tokio::join!(
+            meta_layer.initialize(),
+            block_store.warm_connection(),
+            warm_executable_text_pages(),
+        );
+        init_res?;
+        let base_writeback_root = crate::workspace::cache_scope::writeback_root(
             &args.cache.cache_root,
             header.volume_id,
             workspace_id,
             mount_view.head_epoch,
         )?;
+        let writeback_root = if args.mount_mode.is_shared() {
+            base_writeback_root.join(format!("shared-{}", mount_view.lease_id))
+        } else {
+            base_writeback_root
+        };
         let vfs_config =
             crate::vfs::config::VFSConfig::new_with_cache_config(layout, args.cache.clone())
                 .workspace_writeback_root(writeback_root)
                 .workspace_writer_epoch(mount_view.holder_generation);
         session.as_ref().expect("mount session retained").initialize_packed_writeback_identity(&vfs_config).await?;
+        let workspace_keep_cache = match std::env::var("BREWFS_WORKSPACE_KEEP_CACHE") {
+            Ok(value) => matches!(value.trim().to_ascii_lowercase().as_str(), "1" | "true" | "yes" | "on"),
+            Err(_) => true,
+        };
+        let workspace_posix_acl = std::env::var("BREWFS_FUSE_POSIX_ACL")
+            .ok()
+            .is_some_and(|value| {
+                matches!(
+                    value.trim().to_ascii_lowercase().as_str(),
+                    "1" | "true" | "yes" | "on"
+                )
+            });
+        let fuse_keep_cache = if args.mount_mode.is_shared() {
+            Some(false)
+        } else {
+            args.fuse_keep_cache
+                .or_else(|| workspace_keep_cache.then_some(true))
+        };
         let fs = VFS::from_workspace_components(vfs_config, block_store, meta_layer.clone())?
-            .with_fuse_keep_cache(args.fuse_keep_cache);
-        fs.set_fuse_cache_ttl(Duration::from_millis(args.fuse_cache_ttl_ms));
+            .with_fuse_keep_cache(fuse_keep_cache)
+            .with_fuse_posix_acl(Some(workspace_posix_acl));
+        let fuse_cache_ttl = if args.mount_mode.is_shared() {
+            Duration::from_millis(args.fuse_cache_ttl_ms).min(Duration::from_secs(1))
+        } else {
+            Duration::from_millis(args.fuse_cache_ttl_ms)
+        };
+        fs.set_fuse_cache_ttl(fuse_cache_ttl);
         let stats_installed = meta_layer.install_workspace_stats(fs.stats());
         if cfg!(any(test, feature = "observability")) && !stats_installed {
             return Err(anyhow::anyhow!("Shared workspace statistics extension is already installed"));
         }
-        if packed {
+        if packed_exclusive {
             packed_vfs = Some(fs.clone());
         }
         let concurrency = FuseConcurrencyConfig {
             worker_count: args.fuse_workers,
             max_background: args.fuse_max_background,
         };
-        let packed_mount_path = if packed {
+        let packed_mount_path = if packed_exclusive {
             Some(packed_mount_cutoff::prepare(&args.mount_point, &packed_budget)?)
         } else {
             None
         };
-        packed_mount_attempted = packed;
-        if packed { session.as_mut().expect("mount session retained").mark_packed_attachment_attempted(); }
+        packed_mount_attempted = packed_exclusive;
+        if packed_exclusive { session.as_mut().expect("mount session retained").mark_packed_attachment_attempted(); }
         let handle = if args.privileged {
             mount_vfs_privileged(fs, &args.mount_point, concurrency).await?
         } else {
@@ -2170,9 +2487,9 @@ where
                             packed_kernel_cutoff = Some(cutoff);
                             true
                         })
-                    } else { Ok(!packed) }
+                    } else { Ok(!packed_exclusive) }
                 } else { Ok(false) };
-                packed_cutoff_verified = packed && matches!(cutoff_result, Ok(true));
+                packed_cutoff_verified = packed_exclusive && matches!(cutoff_result, Ok(true));
                 signal?;
                 unmount_result?;
                 cutoff_result?;
@@ -2236,7 +2553,10 @@ where
     };
     let mut metadata_shutdown_result =
         if packed_drain_result.is_ok() && renewal_shutdown_result.is_ok() {
-            if !packed_mount_attempted && let Some(metadata) = packed_metadata.as_ref() {
+            if args.mount_mode.is_exclusive()
+                && !packed_mount_attempted
+                && let Some(metadata) = packed_metadata.as_ref()
+            {
                 metadata
                     .shutdown_packed_runtime_for_clean_release()
                     .await
@@ -2532,6 +2852,63 @@ async fn workspace_cmd(args: WorkspaceArgs) -> anyhow::Result<()> {
             .await
         }
         WorkspaceMetaBackendKind::Redis => {
+            if let WorkspaceCommand::InitPackedVolume {
+                ref manifest_key,
+                ref data_config,
+                ref owner,
+                shared_bucket,
+                ref batch_namespaces,
+            } = command
+                && !batch_namespaces.is_empty()
+            {
+                let (config, lower) =
+                    verify_packed_lower_for_init(manifest_key, data_config).await?;
+                let sem = Arc::new(tokio::sync::Semaphore::new(16));
+                let mut tasks = tokio::task::JoinSet::new();
+                for (index, ns) in batch_namespaces.iter().cloned().enumerate() {
+                    let sem = sem.clone();
+                    let meta_url = meta_url.clone();
+                    let config = config.clone();
+                    let lower = lower.clone();
+                    let owner = owner.clone();
+                    tasks.spawn(async move {
+                        let _permit = sem.acquire_owned().await?;
+                        let task_budget =
+                            crate::workspace::packed::snapshot::SnapshotMountBudget::from_env()?;
+                        let backend = RedisWorkspaceBackend::connect(&meta_url, &ns).await?;
+                        let catalog = Arc::new(
+                            KvWorkspaceStore::new(backend)
+                                .with_packed_reader_pin_budget(task_budget),
+                        );
+                        let ws = init_packed_volume_with_verified(
+                            catalog,
+                            &config,
+                            lower,
+                            owner,
+                            shared_bucket,
+                        )
+                        .await?;
+                        Ok::<_, anyhow::Error>((index, ns, ws))
+                    });
+                }
+                let mut results = Vec::with_capacity(batch_namespaces.len());
+                while let Some(joined) = tasks.join_next().await {
+                    results.push(joined??);
+                }
+                results.sort_by_key(|(index, _, _)| *index);
+                let out: Vec<_> = results
+                    .into_iter()
+                    .map(|(_, ns, ws)| {
+                        serde_json::json!({
+                            "namespace": ns,
+                            "workspace_id": ws.workspace_id,
+                            "workspace": ws,
+                        })
+                    })
+                    .collect();
+                print_json(&out)?;
+                return Ok(());
+            }
             let backend = RedisWorkspaceBackend::connect(&meta_url, &workspace_namespace).await?;
             let catalog = Arc::new(
                 KvWorkspaceStore::new(backend).with_packed_reader_pin_budget(packed_budget.clone()),
@@ -2590,31 +2967,19 @@ async fn workspace_cmd(args: WorkspaceArgs) -> anyhow::Result<()> {
     }
 }
 
-/// Create a workspace volume whose default workspace's sealed base is an
-/// authenticated packed lower. The manifest is opened and verified through
-/// the selected object store before any binding is written; the install lease
-/// is released afterwards so a normal mount can acquire the workspace.
 #[cfg(feature = "workspace")]
-async fn init_packed_volume<W>(
-    store: Arc<W>,
+async fn verify_packed_lower_for_init(
     manifest_key: &str,
     data_config: &std::path::Path,
-    owner: Option<String>,
-) -> anyhow::Result<crate::workspace::model::WorkspaceRecord>
-where
-    W: WorkspaceStore + 'static,
-{
-    use crate::workspace::catalog::{AcquireLease, HeadGuard, ReleaseLease};
-    use crate::workspace::ids::LeaseId;
-    use crate::workspace::model::BaseRevision;
+) -> anyhow::Result<(
+    MountConfig,
+    crate::workspace::publish::binding::VerifiedPackedLower,
+)> {
     use crate::workspace::packed::snapshot::{
         AuthenticatedSnapshot, SnapshotIndexReader, SnapshotObjectKind, SnapshotObjectRef,
     };
-    use crate::workspace::publish::binding::{InstallPackedLowerBinding, VerifiedPackedLower};
+    use crate::workspace::publish::binding::VerifiedPackedLower;
 
-    if store.load_volume_header().await?.is_some() {
-        anyhow::bail!("workspace volume is already initialized")
-    }
     let component = manifest_key.rsplit('/').next().unwrap_or_default();
     let digest: [u8; 32] = hex::decode(component)
         .ok()
@@ -2668,10 +3033,35 @@ where
             verify(create_s3_client(&config).await?, manifest_key, digest).await?
         }
     };
+    Ok((config, lower))
+}
 
+#[cfg(feature = "workspace")]
+async fn init_packed_volume_with_verified<W>(
+    store: Arc<W>,
+    config: &MountConfig,
+    lower: crate::workspace::publish::binding::VerifiedPackedLower,
+    owner: Option<String>,
+    shared_bucket: bool,
+) -> anyhow::Result<crate::workspace::model::WorkspaceRecord>
+where
+    W: WorkspaceStore + 'static,
+{
+    use crate::workspace::catalog::{AcquireLease, HeadGuard, ReleaseLease};
+    use crate::workspace::ids::LeaseId;
+    use crate::workspace::model::BaseRevision;
+    use crate::workspace::publish::binding::InstallPackedLowerBinding;
+
+    if store.load_volume_header().await?.is_some() {
+        anyhow::bail!("workspace volume is already initialized")
+    }
     store.initialize_workspace_schema().await?;
     let workspace_id = WorkspaceId::new();
-    let upper_bucket = workspace_bucket::create(&config, workspace_id).await?;
+    let upper_bucket = if shared_bucket {
+        None
+    } else {
+        workspace_bucket::create(config, workspace_id).await?
+    };
     let workspace = store
         .create_volume_root(CreateVolumeRoot {
             upper_bucket,
@@ -2684,6 +3074,18 @@ where
             owner_id: owner,
         })
         .await?;
+    if shared_bucket {
+        // Assign a random non-overlapping 2^26-slice partition (< 2^61 < i64::MAX)
+        // so independent namespaces sharing one lower S3 bucket never collide on
+        // `chunks-v2/<slice_id>/0` create-only uploads.
+        let random = uuid::Uuid::new_v4();
+        let bytes = random.as_bytes();
+        let raw = u64::from_le_bytes([
+            bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+        ]);
+        let partition = ((raw & ((1u64 << 35) - 1)).max(1)) as i64;
+        store.seed_slice_allocator_floor(partition << 26).await?;
+    }
     let lease = store
         .acquire_lease(AcquireLease {
             workspace_id: workspace.workspace_id,
@@ -2735,6 +3137,28 @@ where
     Ok(store.load_workspace(workspace.workspace_id).await?)
 }
 
+/// Create a workspace volume whose default workspace's sealed base is an
+/// authenticated packed lower. The manifest is opened and verified through
+/// the selected object store before any binding is written; the install lease
+/// is released afterwards so a normal mount can acquire the workspace.
+#[cfg(feature = "workspace")]
+async fn init_packed_volume<W>(
+    store: Arc<W>,
+    manifest_key: &str,
+    data_config: &std::path::Path,
+    owner: Option<String>,
+    shared_bucket: bool,
+) -> anyhow::Result<crate::workspace::model::WorkspaceRecord>
+where
+    W: WorkspaceStore + 'static,
+{
+    if store.load_volume_header().await?.is_some() {
+        anyhow::bail!("workspace volume is already initialized")
+    }
+    let (config, lower) = verify_packed_lower_for_init(manifest_key, data_config).await?;
+    init_packed_volume_with_verified(store, &config, lower, owner, shared_bucket).await
+}
+
 #[cfg(feature = "workspace")]
 async fn workspace_cmd_with_catalog<W>(
     command: WorkspaceCommand,
@@ -2781,8 +3205,17 @@ where
             manifest_key,
             data_config,
             owner,
+            shared_bucket,
+            batch_namespaces,
         } => {
-            let workspace = init_packed_volume(store, &manifest_key, &data_config, owner).await?;
+            if !batch_namespaces.is_empty() {
+                anyhow::bail!(
+                    "--batch-namespace is currently supported only with --meta-backend redis"
+                );
+            }
+            let workspace =
+                init_packed_volume(store, &manifest_key, &data_config, owner, shared_bucket)
+                    .await?;
             print_json(&workspace)?;
         }
         #[cfg(feature = "native-packed-base")]
@@ -2797,6 +3230,7 @@ where
             revision,
             owner,
             data_config,
+            shared_bucket,
         } => {
             validate_workspace_header(&store).await?;
             let revision = match revision {
@@ -2814,7 +3248,8 @@ where
                     })?,
             };
             let mut created =
-                workspace_bucket::fork(store, revision, 1, owner, &data_config).await?;
+                workspace_bucket::fork(store, revision, 1, owner, &data_config, shared_bucket)
+                    .await?;
             print_json(&created.remove(0))?;
         }
         WorkspaceCommand::Fork {
@@ -2822,6 +3257,7 @@ where
             count,
             owner,
             data_config,
+            shared_bucket,
         } => {
             validate_workspace_header(&store).await?;
             if count == 0 {
@@ -2829,7 +3265,8 @@ where
             }
             let revision = source;
             let created =
-                workspace_bucket::fork(store, revision, count, owner, &data_config).await?;
+                workspace_bucket::fork(store, revision, count, owner, &data_config, shared_bucket)
+                    .await?;
             print_json(&created)?;
         }
         WorkspaceCommand::List => {
@@ -3550,6 +3987,90 @@ mod volume_format_tests {
                     "explicit native-tikv arm silently used Packed attribution: {contexts:?}"
                 );
             });
+    }
+
+    #[cfg(feature = "workspace")]
+    #[tokio::test]
+    async fn shared_mount_rejects_local_journal_and_local_buffered_metadata_sync() {
+        let temp = tempfile::tempdir().unwrap();
+        let mount_point = temp.path().join("mnt");
+        std::fs::create_dir_all(&mount_point).unwrap();
+        let data_dir = temp.path().join("data");
+        std::fs::create_dir_all(&data_dir).unwrap();
+        let journal_dir = temp.path().join("journal");
+        std::fs::create_dir_all(&journal_dir).unwrap();
+        let prev_sync = std::env::var_os("BREWFS_METADATA_SYNC");
+        let prev_journal_dir = std::env::var_os("BREWFS_METADATA_JOURNAL_DIR");
+        unsafe {
+            std::env::set_var("BREWFS_METADATA_JOURNAL_DIR", &journal_dir);
+        }
+        for mode in ["local-journal", "local-buffered"] {
+            unsafe {
+                std::env::set_var("BREWFS_METADATA_SYNC", mode);
+            }
+            let cli = Cli::parse_from([
+                "brewfs",
+                "mount",
+                "--volume-format",
+                "workspace",
+                "--workspace",
+                &uuid::Uuid::now_v7().to_string(),
+                "--mount-mode",
+                "shared",
+                "--meta-backend",
+                "redis",
+                "--meta-url",
+                "redis://127.0.0.1:6379/0",
+                "--data-dir",
+                data_dir.to_str().unwrap(),
+                mount_point.to_str().unwrap(),
+            ]);
+            let Command::Mount(args) = cli.cmd else {
+                panic!("expected mount command");
+            };
+            let cfg = MountConfig::from_sources(*args).unwrap();
+            let err = mount_workspace_with_store_dispatch(
+                ChunkLayout::default(),
+                crate::chunk::store::InMemoryBlockStore::new(),
+                &cfg,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                err.to_string().contains("BREWFS_METADATA_SYNC=remote"),
+                "expected remote metadata sync error for {mode}, got: {err}"
+            );
+        }
+        unsafe {
+            match prev_sync {
+                Some(v) => std::env::set_var("BREWFS_METADATA_SYNC", v),
+                None => std::env::remove_var("BREWFS_METADATA_SYNC"),
+            }
+            match prev_journal_dir {
+                Some(v) => std::env::set_var("BREWFS_METADATA_JOURNAL_DIR", v),
+                None => std::env::remove_var("BREWFS_METADATA_JOURNAL_DIR"),
+            }
+        }
+    }
+
+    #[cfg(feature = "workspace")]
+    #[test]
+    fn resolve_workspace_lease_timing_parses_defaults_and_overrides() {
+        assert_eq!(
+            resolve_workspace_lease_timing_from(None, None).unwrap(),
+            (DEFAULT_LEASE_TTL, DEFAULT_HEARTBEAT_INTERVAL)
+        );
+        assert_eq!(
+            resolve_workspace_lease_timing_from(Some("5000"), None).unwrap(),
+            (Duration::from_millis(5000), Duration::from_millis(1666))
+        );
+        assert_eq!(
+            resolve_workspace_lease_timing_from(Some("15000"), Some("3000")).unwrap(),
+            (Duration::from_millis(15000), Duration::from_millis(3000))
+        );
+        assert!(resolve_workspace_lease_timing_from(Some("0"), None).is_err());
+        assert!(resolve_workspace_lease_timing_from(Some("5000"), Some("5000")).is_err());
+        assert!(resolve_workspace_lease_timing_from(Some("5000"), Some("6000")).is_err());
     }
 
     #[cfg(not(feature = "workspace"))]

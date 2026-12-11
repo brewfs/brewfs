@@ -138,6 +138,7 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
             if page.is_empty() {
                 break;
             }
+            let complete = self.backend.short_scan_page_is_end() && page.len() < limits.max_records;
             scan.rows = scan
                 .rows
                 .checked_add(page.len())
@@ -163,7 +164,9 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
                     )])
                     .map_err(|error| WorkspaceError::InvalidReadPlan(error.to_string()))?,
             );
-            after = page.last().map(|entry| entry.key.clone());
+            if !complete {
+                after = page.last().map(|entry| entry.key.clone());
+            }
             for entry in page {
                 let row: DataExtentDelta = decode_open_value(&entry.value, 512)?;
                 row.validate()?;
@@ -178,6 +181,9 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
                 }
                 rows.push(row);
             }
+            if complete {
+                break;
+            }
         }
         Ok(rows)
     }
@@ -188,7 +194,7 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
     pub(super) async fn compact_extent_history(
         &self,
         head: &LayerRecord,
-        packed_base: Option<&LayerRecord>,
+        checked_base: Option<&LayerRecord>,
         reader_limit: usize,
         writes: &mut Vec<KvWrite>,
     ) -> Result<Vec<SnapshotOwnedPermit>, WorkspaceError> {
@@ -221,7 +227,7 @@ impl<B: WorkspaceKvBackend> KvWorkspaceStore<B> {
                     .push(row);
             }
         }
-        let lower_layers = match (packed_base, head.parent_layer_id) {
+        let lower_layers = match (checked_base, head.parent_layer_id) {
             (Some(base), _) => vec![base.layer_id],
             (None, Some(parent)) => self
                 .load_layer_chain(parent)

@@ -232,6 +232,7 @@ pub(super) enum WorkspaceLower {
 
 pub(crate) struct WorkspacePackedLower {
     pub binding: PackedLowerBinding,
+    pub highest_inode: Option<i64>,
     pub metadata: Arc<dyn PackedLowerOperations>,
     pub authority: Arc<dyn WorkspacePackedBindingAuthority>,
     pub upper: Arc<dyn UnifiedReadSourceFetcher>,
@@ -290,6 +291,14 @@ enum MemoKind {
 type MemoFills = Mutex<BTreeMap<(MemoKind, i64), Weak<tokio::sync::Mutex<()>>>>;
 
 impl WorkspacePackedLower {
+    /// True if `ino` can possibly exist in the immutable packed snapshot.
+    /// Inodes strictly above `highest_inode` were allocated exclusively in
+    /// native upper layers and can skip all packed-lower index/memo lookups.
+    #[inline]
+    pub(super) fn ino_can_exist(&self, ino: i64) -> bool {
+        self.highest_inode.is_none_or(|max| ino >= 1 && ino <= max)
+    }
+
     /// Coordinate only concurrent fills. Values (including absence) remain
     /// in the byte-bounded memos; errors and cancellation are never cached.
     async fn lock_memo_fill(
@@ -320,6 +329,9 @@ impl WorkspacePackedLower {
         &self,
         ino: i64,
     ) -> Result<Option<Arc<LowerInodeHot>>, MetaError> {
+        if !self.ino_can_exist(ino) {
+            return Ok(None);
+        }
         if let Some(found) = self.inode_hot_memo.get(&ino) {
             return Ok(found);
         }
@@ -347,6 +359,9 @@ impl WorkspacePackedLower {
         &self,
         ino: i64,
     ) -> Result<Option<Arc<LowerInodeCold>>, MetaError> {
+        if !self.ino_can_exist(ino) {
+            return Ok(None);
+        }
         if let Some(found) = self.inode_cold_memo.get(&ino) {
             return Ok(found);
         }
@@ -440,6 +455,9 @@ impl WorkspacePackedLower {
             ));
         }
         let budget = metadata.mount_budget();
+        let highest_inode = authority
+            .reader_session()
+            .and_then(|reader| reader.highest_inode());
         if let Some(reader) = authority.reader_session() {
             if reader.binding() != &binding {
                 return Err(MetaError::Internal(
@@ -450,6 +468,7 @@ impl WorkspacePackedLower {
         }
         Ok(Arc::new(Self {
             binding,
+            highest_inode,
             metadata,
             authority,
             path_walks: tokio::sync::Semaphore::new(MAX_CONCURRENT_PATH_WALKS),
@@ -739,33 +758,37 @@ pub(super) async fn begin_request<W: WorkspaceStore + 'static>(
         .map_err(budget_to_meta)?;
     let (guard, layers, reader_owner, inodes, fused) =
         capture_inode_fence(meta, &lower, ino).await?;
-    let file_size =
-        match resolve_inode_state(&layers, &inodes, ino).map_err(read_workspace_error)? {
-            Resolution::Present(inode) => {
-                if inode.inode.kind != 0 {
-                    return Err(MetaError::NotSupported(
-                        "read request requires a regular upper file".into(),
-                    )
-                    .into());
-                }
-                inode.inode.size
+    let file_size = match resolve_inode_state(&layers, &inodes, ino)
+        .map_err(read_workspace_error)?
+    {
+        Resolution::Present(inode) => {
+            if inode.inode.kind != 0 {
+                return Err(MetaError::NotSupported(
+                    "read request requires a regular upper file".into(),
+                )
+                .into());
             }
-            Resolution::Masked => return Err(MetaError::NotFound(ino).into()),
-            Resolution::Absent => {
-                let attr = lower
-                    .metadata
-                    .stat_fresh(ino)
-                    .await?
-                    .ok_or(MetaError::NotFound(ino))?;
-                if attr.kind != FileType::File {
-                    return Err(MetaError::NotSupported(
-                        "read request requires a regular lower file".into(),
-                    )
-                    .into());
-                }
-                attr.size
+            inode.inode.size
+        }
+        Resolution::Masked => return Err(MetaError::NotFound(ino).into()),
+        Resolution::Absent => {
+            if lower.budget.state().closed {
+                return Err(MetaError::Io(std::io::Error::from_raw_os_error(libc::ENOMEM)).into());
             }
-        };
+            let attr = lower
+                .inode_hot(ino)
+                .await?
+                .map(|hot| hot.attr.clone())
+                .ok_or(MetaError::NotFound(ino))?;
+            if attr.kind != FileType::File {
+                return Err(MetaError::NotSupported(
+                    "read request requires a regular lower file".into(),
+                )
+                .into());
+            }
+            attr.size
+        }
+    };
     let inode_fence = fused.then(|| InodeFence {
         ino,
         rows: inodes.clone(),
@@ -778,7 +801,7 @@ pub(super) async fn begin_request<W: WorkspaceStore + 'static>(
         inodes: inodes.clone(),
     });
     let local_fence = if fused {
-        meta.lease_local_fence()
+        meta.lease_local_fence_for_layers(&layers)
     } else {
         None
     };
@@ -819,6 +842,7 @@ impl<S: BlockStore + Send + Sync + 'static> UnifiedReadSourceFetcher for NativeU
                 slice_offset,
             } => {
                 let plan = ResolvedReadPlan {
+                    parent_cache: None,
                     segments: vec![ReadPlanSegment::Data {
                         logical_offset: 0,
                         length: output.len() as u64,
@@ -833,6 +857,41 @@ impl<S: BlockStore + Send + Sync + 'static> UnifiedReadSourceFetcher for NativeU
             }
         }
         Ok(())
+    }
+
+    async fn warm_source(&self, source: &ReadSource, len: usize) -> anyhow::Result<()> {
+        match source {
+            ReadSource::Hole => Ok(()),
+            ReadSource::UpperBlock { key, block_offset } => {
+                self.store.warm_range(*key, *block_offset, len).await
+            }
+            ReadSource::LegacySlice {
+                slice_id,
+                slice_offset,
+            } => {
+                let plan = ResolvedReadPlan {
+                    parent_cache: None,
+                    segments: vec![ReadPlanSegment::Data {
+                        logical_offset: 0,
+                        length: len as u64,
+                        slice_id: *slice_id,
+                        slice_offset: *slice_offset,
+                    }],
+                };
+                crate::chunk::read_plan::warm_resolved(
+                    self.store.as_ref(),
+                    self.layout,
+                    0,
+                    len as u64,
+                    &plan,
+                )
+                .await?;
+                Ok(())
+            }
+            ReadSource::PackedFrame { .. } | ReadSource::PackedInline { .. } => {
+                anyhow::bail!("packed source sent to native upper fetcher");
+            }
+        }
     }
 }
 
@@ -909,6 +968,33 @@ impl<W: WorkspaceStore + 'static> UnifiedReadSourceFetcher for CompositeFetcher<
                     .ensure_generation(child.plan.generation)
                     .await?;
                 child.fetcher.read_source(source, output).await
+            }
+        }
+    }
+
+    async fn warm_source(&self, source: &ReadSource, len: usize) -> anyhow::Result<()> {
+        match source {
+            ReadSource::Hole | ReadSource::PackedInline { .. } => Ok(()),
+            ReadSource::UpperBlock { .. } | ReadSource::LegacySlice { .. } => {
+                self.lower.upper.warm_source(source, len).await
+            }
+            ReadSource::PackedFrame { .. } => {
+                let child = self
+                    .children
+                    .iter()
+                    .find(|child| {
+                        child.plan.segments.iter().any(|segment| {
+                            packed_source_covered_by(&segment.source, source, len as u64)
+                        })
+                    })
+                    .ok_or_else(|| {
+                        anyhow::anyhow!("packed source has no retained authenticated owner")
+                    })?;
+                child
+                    .fetcher
+                    .ensure_generation(child.plan.generation)
+                    .await?;
+                child.fetcher.warm_source(source, len).await
             }
         }
     }
@@ -1040,10 +1126,15 @@ pub(super) async fn prepare<W: WorkspaceStore + 'static>(
         }
         Resolution::Masked => return Err(MetaError::NotFound(ino)),
         Resolution::Absent => {
+            if lower.budget.state().closed {
+                return Err(MetaError::Io(std::io::Error::from_raw_os_error(
+                    libc::ENOMEM,
+                )));
+            }
             let attr = lower
-                .metadata
-                .stat_fresh(ino)
+                .inode_hot(ino)
                 .await?
+                .map(|hot| hot.attr.clone())
                 .ok_or(MetaError::NotFound(ino))?;
             if attr.kind != FileType::File {
                 return Err(MetaError::NotSupported(
@@ -1069,10 +1160,11 @@ pub(super) async fn prepare<W: WorkspaceStore + 'static>(
         offset,
         end,
     );
-    let rows = if matches!(
-        cache.and_then(|c| c.get(&key)),
-        Some(super::row_cache::RowValue::EmptyUpper(_))
-    ) {
+    let rows = if meta.packed_extent_upper_empty(&layers, ino).await
+        || matches!(
+            cache.and_then(|c| c.get(&key)),
+            Some(super::row_cache::RowValue::EmptyUpper(_))
+        ) {
         meta.row_cache_counters
             .extent_empty_hits
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);

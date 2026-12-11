@@ -626,3 +626,114 @@ async fn packed_workspace_rename_directory_replaces_empty_and_rejects_nonempty_d
     assert_eq!(f.vfs.stat("/occupied/child").await.unwrap().ino, child);
     f.reader.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn packed_directory_row_cache_hits_and_cross_boundary_posix_semantics() {
+    use crate::workspace::lifecycle::LeaseValidity;
+    let lease = Arc::new(LeaseValidity::new(
+        std::time::Instant::now(),
+        std::time::Duration::from_secs(600),
+    ));
+    let f = fixture_with_options(false, packed().await, Some(lease.clone()), true).await;
+
+    // Create native upper directory + files (strictly above packed highest_inode)
+    // alongside packed lower file `/nonzero`.
+    let work = f.vfs.mkdir_err("/work").await.unwrap();
+    let alpha = f.vfs.create_file("/work/alpha").await.unwrap();
+    let wfh = f
+        .vfs
+        .open(
+            alpha,
+            f.vfs.stat("/work/alpha").await.unwrap(),
+            true,
+            true,
+            false,
+        )
+        .await
+        .unwrap();
+    f.vfs.write(wfh, 0, b"hello-native").await.unwrap();
+    f.vfs.flush(wfh).await.unwrap();
+    f.vfs.close(wfh).await.unwrap();
+
+    // First scan of /work populates RowKey::Directory; second scan + first-read
+    // refresh_dir_handle must serve from cache with 0 remote timed reads.
+    let fh1 = f.vfs.opendir(work).await.unwrap();
+    f.vfs.refresh_dir_handle(fh1).await.unwrap();
+    let p1 = f.vfs.readdir_page_raw_owned(fh1, 0).await.unwrap().unwrap();
+    assert_eq!(p1.entries.len(), 1);
+    assert_eq!(p1.entries[0].name, b"alpha");
+    drop(p1);
+    f.vfs.closedir(fh1).unwrap();
+
+    let timed_before = f.backend.timed_reads.load(Ordering::SeqCst);
+    let fh2 = f.vfs.opendir(work).await.unwrap();
+    f.vfs.refresh_dir_handle(fh2).await.unwrap();
+    let p2 = f.vfs.readdir_page_raw_owned(fh2, 0).await.unwrap().unwrap();
+    assert_eq!(p2.entries.len(), 1);
+    assert_eq!(p2.entries[0].name, b"alpha");
+    assert_eq!(
+        f.backend.timed_reads.load(Ordering::SeqCst),
+        timed_before,
+        "repeat opendir + first readdir must not issue remote fence RPCs under an authoritative lease"
+    );
+    drop(p2);
+    f.vfs.closedir(fh2).unwrap();
+
+    // Cross-boundary root readdir merges packed lower ("nonzero") + native upper ("work").
+    let root_fh = f.vfs.opendir(1).await.unwrap();
+    let root_page = f
+        .vfs
+        .readdir_page_raw_owned(root_fh, 0)
+        .await
+        .unwrap()
+        .unwrap();
+    let root_names: Vec<Vec<u8>> = root_page.entries.iter().map(|e| e.name.clone()).collect();
+    assert!(root_names.contains(&b"nonzero".to_vec()));
+    assert!(root_names.contains(&b"work".to_vec()));
+    drop(root_page);
+    f.vfs.closedir(root_fh).unwrap();
+
+    // Cross-boundary rename from packed lower into native upper dir + truncate + delete/recreate.
+    f.vfs.rename("/nonzero", "/work/from_packed").await.unwrap();
+    assert!(f.vfs.stat("/nonzero").await.is_err());
+    let moved_stat = f.vfs.stat("/work/from_packed").await.unwrap();
+    assert!(moved_stat.size > 0);
+    f.vfs.truncate("/work/from_packed", 4).await.unwrap();
+    assert_eq!(f.vfs.stat("/work/from_packed").await.unwrap().size, 4);
+
+    // Cross-boundary hardlink from native upper into root & unlink + recreate.
+    f.vfs.link("/work/alpha", "/linked_alpha").await.unwrap();
+    assert_eq!(f.vfs.stat("/linked_alpha").await.unwrap().ino, alpha);
+    f.vfs.unlink("/work/alpha").await.unwrap();
+    let recreated = f.vfs.create_file("/work/alpha").await.unwrap();
+    assert_ne!(recreated, alpha);
+    let lattr = f.vfs.stat("/linked_alpha").await.unwrap();
+    let rfh = f
+        .vfs
+        .open(lattr.ino, lattr, true, false, false)
+        .await
+        .unwrap();
+    let read_back = f.vfs.read(rfh, 0, 32).await.unwrap();
+    f.vfs.close(rfh).await.unwrap();
+    assert_eq!(read_back, b"hello-native");
+
+    // Verify RowKey::Directory was invalidated and reflects all mutations.
+    let fh3 = f.vfs.opendir(work).await.unwrap();
+    let p3 = f.vfs.readdir_page_raw_owned(fh3, 0).await.unwrap().unwrap();
+    let work_names: Vec<Vec<u8>> = p3.entries.iter().map(|e| e.name.clone()).collect();
+    assert_eq!(work_names, vec![b"alpha".to_vec(), b"from_packed".to_vec()]);
+    drop(p3);
+    f.vfs.closedir(fh3).unwrap();
+
+    // Verify sealed_layer_packed_range_untouched on the empty root-only base layer.
+    let base_id = f.meta.view_context().await.head_layer_id;
+    let chain = f.store.load_layer_chain(base_id).await.unwrap();
+    assert!(
+        f.store
+            .sealed_layer_packed_range_untouched(chain[1].layer_id, 400)
+            .await
+            .unwrap()
+    );
+
+    f.reader.shutdown().await.unwrap();
+}

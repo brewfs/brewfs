@@ -16,6 +16,7 @@ use crate::workspace::packed_reader_lifecycle::PackedReaderRequestOwner;
 const PAGE_ENTRIES: usize = 256;
 const CHECKPOINTS: usize = 16;
 const MAX_COOKIE: u64 = i64::MAX as u64 - 2;
+const MAX_CACHED_UPPER_DENTRIES: usize = 512;
 
 struct EnumerationOutputOwner {
     _permit: SnapshotOwnedPermit,
@@ -39,6 +40,7 @@ struct EnumerationView<W> {
     lower: Arc<WorkspacePackedLower>,
     guard: HeadGuard,
     layers: [LayerRecord; 2],
+    mount_mode: super::super::model::MountMode,
     local_namespace: Option<(
         namespace_epoch::NamespaceSnapshot,
         Arc<crate::workspace::lifecycle::LeaseValidity>,
@@ -58,10 +60,17 @@ impl<W: WorkspaceStore + 'static> EnumerationView<W> {
         }
         // The immutable lower needs no binding authentication. The writable
         // head/lease fence (one MGET per page) detects same-epoch upper mutation.
-        self.store
-            .validate_read_fence(self.guard.clone(), self.layers.clone())
-            .await
-            .map_err(workspace_to_meta)
+        if self.mount_mode.is_shared() {
+            self.store
+                .validate_shared_read_fence(self.guard.clone(), self.layers.clone())
+                .await
+                .map_err(workspace_to_meta)
+        } else {
+            self.store
+                .validate_read_fence(self.guard.clone(), self.layers.clone())
+                .await
+                .map_err(workspace_to_meta)
+        }
     }
 }
 
@@ -69,6 +78,11 @@ struct WorkspaceDirectory<W> {
     view: EnumerationView<W>,
     lower_dir: Option<DirHandle>,
     native_empty: bool,
+    /// When the complete upper dentry set for this directory fits within
+    /// `MAX_CACHED_UPPER_DENTRIES`, retain it directly (`head` rows sorted by
+    /// name in `..head_len`, `base` rows sorted by name in `head_len..`) so
+    /// pagination and repeat scans avoid per-page backend RPCs.
+    cached_upper: Option<(row_cache::Retained<Vec<DentryDelta>>, usize)>,
     checkpoints: Mutex<VecDeque<MergeCursor>>,
     _reader: Option<PackedReaderRequestOwner>,
     _permit: SnapshotOwnedPermit,
@@ -98,7 +112,7 @@ impl<T> NativePage<T> {
         !self.eof && self.front().is_none()
     }
     fn replace(&mut self, page: WorkspaceNamePage<T>) {
-        self.eof = page.rows.is_empty();
+        self.eof = page.rows.is_empty() || page.end;
         self.page = Some(page);
         self.index = 0;
     }
@@ -109,12 +123,27 @@ struct DirectoryMerge<'a, W> {
     ino: i64,
     cursor: MergeCursor,
     native: [NativePage<DentryDelta>; 2],
+    cached_pos: [usize; 2],
     lower: Option<OwnedDirectoryPage>,
     lower_index: usize,
     lower_eof: bool,
     examined: u64,
 }
 impl<W: WorkspaceStore + 'static> DirectoryMerge<'_, W> {
+    #[inline]
+    fn native_front(&self, ordinal: usize) -> Option<&DentryDelta> {
+        if let Some((rows, head_len)) = &self.source.cached_upper {
+            let slice = if ordinal == 0 {
+                &rows[..*head_len]
+            } else {
+                &rows[*head_len..]
+            };
+            slice.get(self.cached_pos[ordinal])
+        } else {
+            self.native[ordinal].front()
+        }
+    }
+
     async fn next_visible(&mut self) -> Result<Option<RawDirEntry>, MetaError> {
         loop {
             if self.examined.is_multiple_of(32) {
@@ -129,23 +158,25 @@ impl<W: WorkspaceStore + 'static> DirectoryMerge<'_, W> {
                 // skipping a long sequence of whiteouts.
                 tokio::task::yield_now().await;
             }
-            for ordinal in 0..2 {
-                if self.native[ordinal].needs_page() {
-                    // Do not retain an exhausted page while acquiring its replacement.
-                    self.native[ordinal].page = None;
-                    let page = self
-                        .source
-                        .view
-                        .store
-                        .get_dentry_delta_page(
-                            self.source.view.layers[ordinal].layer_id,
-                            self.ino,
-                            self.cursor.after[ordinal].as_deref(),
-                            self.source.view.lower.budget.clone(),
-                        )
-                        .await
-                        .map_err(workspace_to_meta)?;
-                    self.native[ordinal].replace(page);
+            if self.source.cached_upper.is_none() {
+                for ordinal in 0..2 {
+                    if self.native[ordinal].needs_page() {
+                        // Do not retain an exhausted page while acquiring its replacement.
+                        self.native[ordinal].page = None;
+                        let page = self
+                            .source
+                            .view
+                            .store
+                            .get_dentry_delta_page(
+                                self.source.view.layers[ordinal].layer_id,
+                                self.ino,
+                                self.cursor.after[ordinal].as_deref(),
+                                self.source.view.lower.budget.clone(),
+                            )
+                            .await
+                            .map_err(workspace_to_meta)?;
+                        self.native[ordinal].replace(page);
+                    }
                 }
             }
             if !self.lower_eof
@@ -158,7 +189,7 @@ impl<W: WorkspaceStore + 'static> DirectoryMerge<'_, W> {
                 self.lower_index = 0;
                 self.lower = match &self.source.lower_dir {
                     Some(dir) => Some(
-                        dir.get_entries_page_raw_owned(self.cursor.lower, 32)
+                        dir.get_entries_page_raw_owned(self.cursor.lower, PAGE_ENTRIES)
                             .await?,
                     ),
                     None => None,
@@ -172,10 +203,10 @@ impl<W: WorkspaceStore + 'static> DirectoryMerge<'_, W> {
                 .lower
                 .as_ref()
                 .and_then(|page| page.entries.get(self.lower_index));
-            let name = self
-                .native
-                .iter()
-                .filter_map(|page| page.front().map(|row| row.name.as_slice()))
+            let name = [self.native_front(0), self.native_front(1)]
+                .into_iter()
+                .flatten()
+                .map(|row| row.name.as_slice())
                 .chain(lower.map(|row| row.name.as_slice()))
                 .min()
                 .map(<[u8]>::to_vec);
@@ -186,7 +217,7 @@ impl<W: WorkspaceStore + 'static> DirectoryMerge<'_, W> {
             let mut winner = None;
             let mut native_winner = false;
             for ordinal in 0..2 {
-                if let Some(row) = self.native[ordinal].front().filter(|row| row.name == name) {
+                if let Some(row) = self.native_front(ordinal).filter(|row| row.name == name) {
                     if !native_winner {
                         native_winner = true;
                         if row.op == DentryOp::Put {
@@ -202,7 +233,11 @@ impl<W: WorkspaceStore + 'static> DirectoryMerge<'_, W> {
                         }
                     }
                     self.cursor.after[ordinal] = Some(name.clone());
-                    self.native[ordinal].index += 1;
+                    if self.source.cached_upper.is_some() {
+                        self.cached_pos[ordinal] += 1;
+                    } else {
+                        self.native[ordinal].index += 1;
+                    }
                 }
             }
             if lower.is_some_and(|row| row.name == name) {
@@ -229,6 +264,13 @@ impl<W: WorkspaceStore + 'static> DirectoryMerge<'_, W> {
 
 #[async_trait]
 impl<W: WorkspaceStore + 'static> DirectoryPageSource for WorkspaceDirectory<W> {
+    fn is_locally_fresh_for_first_read(&self) -> bool {
+        self.view
+            .local_namespace
+            .as_ref()
+            .is_some_and(|(namespace, lease)| namespace.unchanged() && lease.authoritative())
+    }
+
     async fn revalidate_for_rewind(&self) -> Result<bool, MetaError> {
         let Some((namespace, lease)) = &self.view.local_namespace else {
             return Ok(false);
@@ -319,11 +361,23 @@ impl<W: WorkspaceStore + 'static> DirectoryPageSource for WorkspaceDirectory<W> 
             .max_by_key(|cursor| cursor.visible)
             .cloned()
             .unwrap_or_default();
+        let cached_pos = match &self.cached_upper {
+            Some((rows, head_len)) => {
+                let slices = [&rows[..*head_len], &rows[*head_len..]];
+                std::array::from_fn(|ordinal| match &cursor.after[ordinal] {
+                    Some(after) => slices[ordinal]
+                        .partition_point(|row| row.name.as_slice() <= after.as_slice()),
+                    None => 0,
+                })
+            }
+            None => [0, 0],
+        };
         let mut merge = DirectoryMerge {
             source: self,
             ino,
             cursor,
             native: [NativePage::default(), NativePage::default()],
+            cached_pos,
             lower: None,
             lower_index: 0,
             lower_eof: self.lower_dir.is_none(),
@@ -422,14 +476,51 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             .budget
             .admit(&[(SnapshotBudgetPool::Metadata, 32 << 10)])
             .map_err(packed_lower::budget_to_meta)?;
-        let (guard, layers, reader) =
+        let cached_chain = self.chain().await?;
+        let local_untouched_dir =
+            local_namespace.is_some() && self.packed_dir_upper_empty(&cached_chain, ino).await;
+        let local_head_hint = if local_namespace.is_some() && self.row_caches_authoritative() {
+            let head_id = cached_chain[0].layer_id;
+            if let Some(committed) = self.store.peek_committed_head(head_id) {
+                Some(committed)
+            } else if local_untouched_dir
+                || !self
+                    .head_layer_touched
+                    .load(std::sync::atomic::Ordering::Acquire)
+            {
+                Some(cached_chain[0].clone())
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let (guard, layers, reader) = if let Some(head) = local_head_hint {
+            let reader = lower
+                .authority
+                .retain_reader_request()
+                .map_err(workspace_to_meta)?;
+            let guard = self.guard().await;
+            let [_, base]: [LayerRecord; 2] = cached_chain
+                .try_into()
+                .map_err(|_| workspace_to_meta(WorkspaceError::Fenced))?;
+            let layers = [head, base];
+            if layers[1].layer_id != lower.binding.base_layer_id {
+                return Err(workspace_to_meta(WorkspaceError::Fenced));
+            }
+            validate_fixed_layer_pair(&layers).map_err(workspace_to_meta)?;
+            (guard, layers, reader)
+        } else {
             crate::observe_hot_path!(DirectoryFence, self.packed_enumeration_fence().await)?
-                .ok_or_else(|| MetaError::Internal("packed directory missing fence".into()))?;
+                .ok_or_else(|| MetaError::Internal("packed directory missing fence".into()))?
+        };
         let attr = self.stat(ino).await?.ok_or(MetaError::NotFound(ino))?;
         if attr.kind != FileType::Dir {
             return Err(MetaError::NotDirectory(ino));
         }
-        let lower_dir = if lower.metadata.stat(ino).await?.is_some() {
+        let lower_dir = if ino == self.root_ino()
+            || (lower.ino_can_exist(ino) && lower.inode_hot(ino).await?.is_some())
+        {
             Some(lower.metadata.opendir(ino).await?)
         } else {
             None
@@ -437,29 +528,111 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
         let cache = self.empty_query_cache();
         let key =
             row_cache::RowKey::EmptyDirectory(row_cache::ReadViewKey::new(&guard, &layers), ino);
-        let cached_empty = matches!(
+        let dir_cache = self
+            .upper_row_cache()
+            .filter(|_| self.lease_validity.is_some() && self.untouched_upper_fast_path);
+        let dir_key = row_cache::RowKey::Directory([layers[0].layer_id, layers[1].layer_id], ino);
+        let untouched_empty = self.packed_dir_upper_empty(&layers, ino).await;
+        if local_untouched_dir && !untouched_empty {
+            return Err(workspace_to_meta(WorkspaceError::Busy));
+        }
+        let mut native_empty = true;
+        let mut cached_upper: Option<(row_cache::Retained<Vec<DentryDelta>>, usize)> = None;
+        let mut store_dir_cache: Option<(
+            &row_cache::UpperRowCache,
+            row_cache::RowTicket,
+            row_cache::Retained<Vec<DentryDelta>>,
+        )> = None;
+        let mut store_empty_cache: Option<(&row_cache::UpperRowCache, row_cache::RowTicket)> = None;
+
+        if untouched_empty {
+            self.row_cache_counters
+                .directory_empty_hits
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if let Some(row_cache::RowValue::Dentry(rows)) =
+            dir_cache.and_then(|c| c.get(&dir_key))
+        {
+            if rows.is_empty() {
+                self.row_cache_counters
+                    .directory_empty_hits
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            } else {
+                let head_id = layers[0].layer_id;
+                let head_len = rows.partition_point(|row| row.layer_id == head_id);
+                native_empty = false;
+                cached_upper = Some((rows, head_len));
+            }
+        } else if matches!(
             cache.and_then(|c| c.get(&key)),
             Some(row_cache::RowValue::EmptyUpper(_))
-        );
-        let ticket = cache.map(row_cache::UpperRowCache::ticket);
-        let mut native_empty = true;
-        if cached_empty {
+        ) {
             self.row_cache_counters
                 .directory_empty_hits
                 .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         } else {
-            for layer in &layers {
-                self.row_cache_counters
-                    .directory_queries
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let page = crate::observe_hot_path!(
-                    DirectoryQuery,
-                    self.store
-                        .get_dentry_delta_page(layer.layer_id, ino, None, lower.budget.clone())
-                        .await
-                )
-                .map_err(workspace_to_meta)?;
-                native_empty &= page.rows.is_empty();
+            let empty_ticket = cache.map(row_cache::UpperRowCache::ticket);
+            let dir_ticket = dir_cache.map(row_cache::UpperRowCache::ticket);
+            let skip_base = self.packed_base_proven_root_only(&layers[1]);
+            let mut collected: Vec<DentryDelta> = Vec::new();
+            let mut head_len = 0usize;
+            let mut complete = dir_cache.is_some();
+            for (ordinal, layer) in layers.iter().enumerate() {
+                if ordinal == 1 && skip_base {
+                    continue;
+                }
+                let mut after: Option<Vec<u8>> = None;
+                loop {
+                    self.row_cache_counters
+                        .directory_queries
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    let page = crate::observe_hot_path!(
+                        DirectoryQuery,
+                        self.store
+                            .get_dentry_delta_page(
+                                layer.layer_id,
+                                ino,
+                                after.as_deref(),
+                                lower.budget.clone(),
+                            )
+                            .await
+                    )
+                    .map_err(workspace_to_meta)?;
+                    let page_empty = page.rows.is_empty();
+                    let page_end = page_empty || page.end;
+                    if !page_empty {
+                        native_empty = false;
+                    }
+                    if !complete {
+                        break;
+                    }
+                    if collected.len().saturating_add(page.rows.len()) > MAX_CACHED_UPPER_DENTRIES {
+                        complete = false;
+                        collected.clear();
+                        break;
+                    }
+                    if let Some(last) = page.rows.last() {
+                        after = Some(last.name.clone());
+                    }
+                    collected.extend(page.rows);
+                    if page_end {
+                        break;
+                    }
+                }
+                if ordinal == 0 && complete {
+                    head_len = collected.len();
+                }
+            }
+            if complete {
+                let retained = row_cache::Retained::new(collected);
+                if !native_empty {
+                    cached_upper = Some((retained.clone(), head_len));
+                }
+                if let (Some(c), Some(t)) = (dir_cache, dir_ticket) {
+                    store_dir_cache = Some((c, t, retained));
+                }
+            }
+            if native_empty && let (Some(c), Some(t)) = (cache, empty_ticket) {
+                store_empty_cache = Some((c, t));
             }
         }
         let view = EnumerationView {
@@ -467,19 +640,24 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             lower,
             guard,
             layers,
+            mount_mode: self.mount_mode,
             local_namespace,
         };
         view.validate().await?;
-        if !cached_empty
-            && native_empty
-            && let (Some(cache), Some(ticket)) = (cache, ticket)
-        {
-            cache.insert(ticket, key, row_cache::RowValue::EmptyUpper(ticket));
+        if local_untouched_dir && !self.packed_dir_upper_empty(&view.layers, ino).await {
+            return Err(workspace_to_meta(WorkspaceError::Busy));
+        }
+        if let Some((c, t, retained)) = store_dir_cache {
+            c.insert(t, dir_key, row_cache::RowValue::Dentry(retained));
+        }
+        if let Some((c, t)) = store_empty_cache {
+            c.insert(t, key, row_cache::RowValue::EmptyUpper(t));
         }
         let source = WorkspaceDirectory {
             view,
             lower_dir,
             native_empty,
+            cached_upper,
             checkpoints: Mutex::new(VecDeque::with_capacity(CHECKPOINTS)),
             _reader: reader,
             _permit: permit,
@@ -509,6 +687,38 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                 _permit: permit,
                 _reader: reader,
             });
+        let cached_chain = self.chain().await?;
+        if self.packed_xattr_upper_empty(&cached_chain, ino).await {
+            if self.stat(ino).await?.is_none() {
+                return Err(MetaError::NotFound(ino));
+            }
+            let cold = if lower.ino_can_exist(ino) {
+                lower.metadata.frozen_cold_attributes_owned(ino).await?
+            } else {
+                None
+            };
+            if self.packed_xattr_upper_empty(&cached_chain, ino).await {
+                let mut names = Vec::new();
+                let mut bytes = 0usize;
+                if let Some(cold) = cold {
+                    for row in &cold.xattrs {
+                        bytes = bytes.checked_add(row.name.len() + 1).ok_or_else(|| {
+                            MetaError::Io(std::io::Error::from_raw_os_error(libc::E2BIG))
+                        })?;
+                        if bytes > 65536 {
+                            return Err(MetaError::Io(std::io::Error::from_raw_os_error(
+                                libc::E2BIG,
+                            )));
+                        }
+                        names.push(row.name.clone());
+                    }
+                }
+                return Ok(OwnedXattrNames {
+                    names,
+                    guard: Some(output_owner),
+                });
+            }
+        }
         let fence = self.packed_enumeration_fence().await?;
         if self.stat(ino).await?.is_none() {
             return Err(MetaError::NotFound(ino));
@@ -517,7 +727,11 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
             .as_ref()
             .ok_or_else(|| MetaError::Internal("packed xattrs missing fence".into()))?
             .1;
-        let cold = lower.metadata.frozen_cold_attributes_owned(ino).await?;
+        let cold = if lower.ino_can_exist(ino) {
+            lower.metadata.frozen_cold_attributes_owned(ino).await?
+        } else {
+            None
+        };
         let lower_names = cold
             .as_ref()
             .map(|attrs| attrs.xattrs.as_slice())
@@ -539,10 +753,17 @@ impl<W: WorkspaceStore + 'static> WorkspaceMetaLayer<W> {
                 let (guard, layers, _) = fence
                     .as_ref()
                     .ok_or_else(|| MetaError::Internal("packed xattrs missing fence".into()))?;
-                self.store
-                    .validate_read_fence(guard.clone(), layers.clone())
-                    .await
-                    .map_err(workspace_to_meta)?;
+                if self.mount_mode.is_shared() {
+                    self.store
+                        .validate_shared_read_fence(guard.clone(), layers.clone())
+                        .await
+                        .map_err(workspace_to_meta)?;
+                } else {
+                    self.store
+                        .validate_read_fence(guard.clone(), layers.clone())
+                        .await
+                        .map_err(workspace_to_meta)?;
+                }
                 tokio::task::yield_now().await;
             }
             for ordinal in 0..2 {
