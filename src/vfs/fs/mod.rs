@@ -1146,6 +1146,7 @@ where
     fuse_keep_cache: Option<bool>,
     /// Mount-local override for FUSE_POSIX_ACL negotiation; None uses meta capability.
     fuse_posix_acl: Option<bool>,
+    pub(crate) packed_snapshot_cache_ttl: Option<Duration>,
     /// Background tasks (compaction and gc) - only present when enabled
     #[allow(dead_code)]
     background_tasks: Option<VfsBackgroundTasks>,
@@ -1183,6 +1184,7 @@ where
             state: Arc::clone(&self.state),
             fuse_keep_cache: self.fuse_keep_cache,
             fuse_posix_acl: self.fuse_posix_acl,
+            packed_snapshot_cache_ttl: self.packed_snapshot_cache_ttl,
             // Note: background tasks are not cloned as they should be unique per VFS instance
             background_tasks: None,
         }
@@ -1715,6 +1717,7 @@ where
             state,
             fuse_keep_cache: None,
             fuse_posix_acl: None,
+            packed_snapshot_cache_ttl: None,
             background_tasks,
         })
     }
@@ -1724,6 +1727,17 @@ where
     /// apply only to this mount and are inherited by its session clones.
     pub(crate) fn with_fuse_keep_cache(mut self, keep_cache: Option<bool>) -> Self {
         self.fuse_keep_cache = keep_cache;
+        self
+    }
+
+    #[cfg(any(feature = "workspace", test))]
+    pub(crate) fn with_packed_snapshot_cache(
+        mut self,
+        keep_cache: Option<bool>,
+        ttl: Duration,
+    ) -> Self {
+        self.fuse_keep_cache = keep_cache;
+        self.packed_snapshot_cache_ttl = Some(ttl);
         self
     }
 

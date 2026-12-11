@@ -2031,7 +2031,6 @@ impl<B: ObjectBackend + Send + Sync + 'static> BlockStore for ObjectBlockStore<B
         {
             return Ok(());
         }
-
         // Only small reads need a layout decision before joining the full-read
         // flight. Keeping the full-read probe inside that flight lets a
         // concurrent small read piggyback instead of issuing its own probe.
